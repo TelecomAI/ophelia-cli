@@ -21,7 +21,6 @@ async def on_thinking(event: ThinkingDisplay) -> None:
         print(f" Thinking {event.text}")
 
 
-
 async def on_message(event: MessageDisplay) -> None:
     """Stream a message chunk to the user."""
     if event.text:
@@ -40,9 +39,7 @@ async def on_permission_request(event: PermissionRequest) -> bool:
     print(f"\n Permission requested for: {event.tool_name}")
     print(f"Arguments: {event.args}")
 
-    answer = await asyncio.to_thread(
-        input, "Do you allow this action? (y/n): "
-    )
+    answer = await asyncio.to_thread(input, "Do you allow this action? (y/n): ")
 
     return answer.strip().lower() == "y"
 
