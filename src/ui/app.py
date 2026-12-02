@@ -1,27 +1,42 @@
-"""Interactive terminal UI controller for Ophelia."""
+"""Full-screen prompt_toolkit shell: header, scrollable transcript, prompt bar.
+
+The shell owns exactly one :class:`prompt_toolkit` Application, which means one owner
+of the terminal: the transcript is a viewport over the rendered conversation (header
+included, so it scrolls away) and the prompt bar sits at the bottom and grows with its
+text. While a tool call awaits approval the prompt bar gives way to the approval box,
+so the conversation stays on screen and the input returns once the answer is in.
+
+The transcript is rendered to ANSI text elsewhere; this module only decides which
+lines of it are visible. Scrolling is a viewport offset rather than terminal
+scrollback, because the application owns the alternate screen.
+"""
 
 from __future__ import annotations
 
-import argparse
-import sys
-import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+import asyncio
+import math
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 
-from prompt_toolkit.application import Application
+from prompt_toolkit import Application
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.formatted_text import ANSI, FormattedText
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.key_processor import KeyPressEvent
-from prompt_toolkit.layout.containers import VSplit, Window
+from prompt_toolkit.layout import FormattedTextControl
+from prompt_toolkit.layout.containers import (
+    ConditionalContainer,
+    HSplit,
+    VSplit,
+    Window,
+)
 from prompt_toolkit.layout.controls import BufferControl
-from prompt_toolkit.layout.layout import Layout as PTLayout
+from prompt_toolkit.layout.dimension import Dimension as D
+from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.styles import Style as PTStyle
-from rich.console import Console, ConsoleRenderable, Group
-from rich.live import Live
 
 from src.ui.components import (
     BACKGROUND_COLOR,
@@ -30,386 +45,361 @@ from src.ui.components import (
     PROMPT_BACKGROUND_COLOR,
     PROMPT_PLACEHOLDER,
     TEXT_COLOR,
-    assistant_response_component,
-    blank_line,
-    done_component,
-    header_component,
-    status_component,
-    status_spinner,
-    step_component,
-    user_prompt_component,
+    permission_component,
+    to_ansi,
 )
 
-DEFAULT_MODEL_NAME = "Claude Fable 5.1"
-DEFAULT_CONTEXT_SIZE = "1M"
-DEFAULT_QUOTE = "Fix the bug, you must.\nBlame the compiler, you shall not."
+PROMPT_MAX_ROWS = 8
+PROMPT_PREFIX = "> "
+PROMPT_CONTINUATION = "  "
 
-PREVIEW_PROMPT = (
-    "Write a simple Python code that opens a CSV file and loads the data into a variable df."
-)
-PREVIEW_STEPS = (
-    "I will verify the .csv file structure.",
-    "I will create a Python script to load the data.",
-)
-PREVIEW_RESPONSE = (
-    "Here is the standard Python code using the pandas library to read a CSV file:\n\n"
-    "```python\n"
-    "import pandas as pd\n\n"
-    "# Load the CSV file into a DataFrame\n"
-    "df = pd.read_csv('your_file.csv')\n"
-    "```"
-)
+# Left margin + right margin + the one-column pad right of the text + the prompt glyph.
+PROMPT_CHROME_WIDTH = HORIZONTAL_MARGIN * 2 + 1 + len(PROMPT_PREFIX)
+
+SubmitHandler = Callable[[str], Awaitable[bool]]
+
+
+def prompt_rows(text: str, columns: int) -> int:
+    """Return how many rows the prompt bar needs for ``text`` at ``columns`` wide."""
+    usable = max(1, columns - PROMPT_CHROME_WIDTH)
+    rows = sum(max(1, math.ceil(len(line) / usable)) for line in text.split("\n"))
+    return min(PROMPT_MAX_ROWS, max(1, rows))
+
+
+def visible_top(total: int, rows: int, scroll_top: int | None) -> int:
+    """Return the first visible line index; ``None`` means stick to the newest line."""
+    max_top = max(0, total - rows)
+    if scroll_top is None:
+        return max_top
+    return max(0, min(scroll_top, max_top))
+
+
+def visible_slice(lines: Sequence[str], top: int, rows: int) -> list[str]:
+    """Return the lines visible in a viewport of ``rows`` lines starting at ``top``."""
+    return list(lines[top : top + rows])
 
 
 @dataclass
-class TurnResult:
-    """Data rendered for a completed assistant turn."""
+class _Approval:
+    """One open approval box."""
 
-    steps: list[str] = field(default_factory=list)
-    elapsed: str = "0.0s"
-    tokens: str = "0"
-    tools_used: int = 0
-    response: str = ""
-    status_text: str = "Cooking ..."
+    title: str
+    body: str
+    allow: bool
+    future: asyncio.Future[bool]
 
 
-def _bg_escape(hex_color: str) -> str:
-    value = hex_color.lstrip("#")
-    r, g, b = int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
-    return f"\x1b[48;2;{r};{g};{b}m"
+class OpheliaApp:
+    """The single full-screen application: layout, key bindings and modal approval."""
 
+    def __init__(self, *, render_transcript: Callable[[int], str]) -> None:
+        self._render_transcript = render_transcript
 
-def _enter_alt_screen() -> None:
-    """Switch to the alternate screen buffer so shell prompt / sticky scroll are hidden."""
-    sys.stdout.write("\x1b[?1049h")
-    sys.stdout.flush()
+        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._buffer = Buffer(multiline=True)
+        self._scroll_top: int | None = None
+        self._transcript_lines: list[str] = []
+        self._approval: _Approval | None = None
 
+        self._app = self._build()
 
-def _paint_terminal_canvas() -> None:
-    """Clear the viewport and paint the entire canvas with #121029."""
-    sys.stdout.write(f"\x1b]11;{BACKGROUND_COLOR}\x07{_bg_escape(BACKGROUND_COLOR)}\x1b[2J\x1b[H")
-    sys.stdout.flush()
+    # ------------------------------------------------------------------ lifecycle
 
+    async def run(self, on_submit: SubmitHandler) -> None:
+        """Run the application, handing every submitted prompt to ``on_submit``.
 
-def _restore_terminal_canvas() -> None:
-    """Reset terminal attributes, OSC 11 background, and exit alternate screen."""
-    sys.stdout.write("\x1b]111\x07\x1b[0m\x1b[?1049l")
-    sys.stdout.flush()
+        ``on_submit`` returns False to leave the UI (``/exit``); returning True keeps
+        the prompt bar open. Prompts are processed one at a time, in order, while the
+        application keeps rendering.
+        """
+        app_task = asyncio.ensure_future(self._app.run_async())
+        app_task.add_done_callback(lambda _: self._queue.put_nowait(None))
+        try:
+            while True:
+                prompt = await self._queue.get()
+                if prompt is None:
+                    break
+                if not await on_submit(prompt):
+                    break
+        finally:
+            if not app_task.done() and not self._app.is_done:
+                self._app.exit(result=None)
+            await app_task
 
+    def refresh(self) -> None:
+        """Ask the application to repaint, e.g. after the transcript changed."""
+        self._app.invalidate()
 
-def _prompt_line_prefix(line_number: int, wrap_count: int) -> FormattedText:
-    prefix = "> " if (line_number == 0 and wrap_count == 0) else "  "
-    return FormattedText([(f"fg:{TEXT_COLOR} bg:{PROMPT_BACKGROUND_COLOR}", prefix)])
+    async def ask(self, title: str, body: str) -> bool:
+        """Take over the prompt bar with the approval box until the user answers."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bool] = loop.create_future()
+        self._approval = _Approval(title=title, body=body, allow=False, future=future)
+        self._app.layout.focus(self._dialog_window)
+        self._app.invalidate()
+        try:
+            return await future
+        finally:
+            self._approval = None
+            self._app.layout.focus(self._buffer)
+            self._app.invalidate()
 
+    # --------------------------------------------------------------------- layout
 
-class _ResizeAwareApplication(Application[str | None]):
-    """prompt_toolkit Application that re-renders scrollback content on terminal resize."""
+    def _build(self) -> Application[None]:
+        style = PTStyle.from_dict(
+            {
+                "": f"bg:{BACKGROUND_COLOR}",
+                "canvas": f"bg:{BACKGROUND_COLOR}",
+                "prompt": f"fg:{TEXT_COLOR} bg:{PROMPT_BACKGROUND_COLOR}",
+                "placeholder": f"fg:{GRAY_TEXT_COLOR} bg:{PROMPT_BACKGROUND_COLOR}",
+                "prompt-text": f"fg:{TEXT_COLOR} bg:{PROMPT_BACKGROUND_COLOR}",
+            }
+        )
+        kb = self._build_key_bindings()
 
-    def __init__(
-        self,
-        *args: object,
-        on_resize_redraw: Callable[[], None] | None = None,
-        **kwargs: object,
-    ) -> None:
-        self._on_resize_redraw = on_resize_redraw
-        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        empty = Condition(lambda: self._buffer.text == "")
+        placeholder = ConditionalProcessor(
+            AfterInput(FormattedText([("class:placeholder", PROMPT_PLACEHOLDER)])),
+            filter=empty,
+        )
 
-    def _on_resize(self) -> None:
-        self.renderer.erase(leave_alternate_screen=False)
-        if self._on_resize_redraw is not None:
-            self._on_resize_redraw()
-        self._request_absolute_cursor_position()
-        self._redraw()
-
-
-def read_styled_prompt(
-    placeholder: str = PROMPT_PLACEHOLDER,
-    *,
-    on_resize_redraw: Callable[[], None] | None = None,
-) -> str | None:
-    """Read interactive input inside the #21233E bar with #121029 margins."""
-    buffer = Buffer(multiline=True)
-    is_empty = Condition(lambda: buffer.text == "")
-
-    kb = KeyBindings()
-
-    @kb.add("enter")
-    def _submit(event: KeyPressEvent) -> None:
-        text = event.app.current_buffer.text.strip()
-        if text:
-            event.app.exit(result=text)
-
-    @kb.add("escape", "enter")
-    def _newline(event: KeyPressEvent) -> None:
-        event.app.current_buffer.insert_text("\n")
-
-    @kb.add("c-c")
-    @kb.add("c-d")
-    def _abort(event: KeyPressEvent) -> None:
-        event.app.exit(result=None)
-
-    pt_style = PTStyle.from_dict(
-        {
-            "canvas": f"bg:{BACKGROUND_COLOR}",
-            "prompt-bg": f"bg:{PROMPT_BACKGROUND_COLOR} fg:{TEXT_COLOR}",
-            "placeholder": f"bg:{PROMPT_BACKGROUND_COLOR} fg:{GRAY_TEXT_COLOR}",
-        }
-    )
-
-    placeholder_processor = ConditionalProcessor(
-        AfterInput(FormattedText([("class:placeholder", placeholder)])),
-        filter=is_empty,
-    )
-
-    input_window = Window(
-        content=BufferControl(
-            buffer=buffer,
-            input_processors=[placeholder_processor],
-            key_bindings=kb,
-        ),
-        wrap_lines=True,
-        dont_extend_height=True,
-        style="class:prompt-bg",
-        get_line_prefix=_prompt_line_prefix,
-    )
-
-    layout = PTLayout(
-        VSplit(
+        prompt_window = Window(
+            content=BufferControl(
+                buffer=self._buffer,
+                input_processors=[placeholder],
+                key_bindings=kb,
+            ),
+            wrap_lines=True,
+            dont_extend_height=True,
+            height=D(min=1, max=PROMPT_MAX_ROWS),
+            style="class:prompt",
+            get_line_prefix=self._prompt_prefix,
+        )
+        prompt_bar = VSplit(
             [
                 Window(
                     width=HORIZONTAL_MARGIN,
+                    char=" ",
                     dont_extend_height=True,
                     style="class:canvas",
-                    char=" ",
                 ),
-                input_window,
-                Window(width=1, dont_extend_height=True, style="class:prompt-bg", char=" "),
+                prompt_window,
+                Window(width=1, char=" ", dont_extend_height=True, style="class:prompt"),
                 Window(
                     width=HORIZONTAL_MARGIN,
+                    char=" ",
                     dont_extend_height=True,
                     style="class:canvas",
-                    char=" ",
                 ),
             ]
         )
-    )
 
-    app = _ResizeAwareApplication(
-        layout=layout,
-        style=pt_style,
-        color_depth=ColorDepth.DEPTH_24_BIT,
-        full_screen=False,
-        erase_when_done=True,
-        on_resize_redraw=on_resize_redraw,
-    )
-    return app.run()
-
-
-class OpheliaUI:
-    """Controller for rendering the Ophelia terminal interface."""
-
-    def __init__(
-        self,
-        model_name: str = DEFAULT_MODEL_NAME,
-        context_size: str = DEFAULT_CONTEXT_SIZE,
-        quote: str = DEFAULT_QUOTE,
-        console: Console | None = None,
-    ) -> None:
-        self.model_name = model_name
-        self.context_size = context_size
-        self.quote = quote
-        self.console = console or Console(color_system="truecolor")
-        self._history: list[tuple[str, TurnResult, str]] = []
-
-    def start(self) -> None:
-        """Enter alternate screen, enforce #121029 canvas, and print the home header."""
-        _enter_alt_screen()
-        _paint_terminal_canvas()
-        self.console.print(header_component(self.model_name, self.context_size, self.quote))
-
-    def redraw(self) -> None:
-        """Re-render the full canvas, header, and conversation history at the current width."""
-        _paint_terminal_canvas()
-        self.console.print(header_component(self.model_name, self.context_size, self.quote))
-        for prompt_text, result, status_frame in self._history:
-            self._print_turn(prompt_text, result, status_frame=status_frame)
-            self.console.print(blank_line())
-
-    def _print_turn(
-        self,
-        prompt_text: str,
-        result: TurnResult,
-        *,
-        status_frame: str = "⠋",
-    ) -> None:
-        """Print a completed turn without mutating history."""
-        self.console.print(user_prompt_component(prompt_text))
-        self.console.print(blank_line())
-        self.console.print(status_component(result.status_text, frame_char=status_frame))
-        if result.steps:
-            self.console.print(blank_line())
-            for idx, step in enumerate(result.steps):
-                if idx > 0:
-                    self.console.print(blank_line())
-                self.console.print(step_component(step))
-        self.console.print(done_component(result.elapsed, result.tokens, result.tools_used))
-        if result.response:
-            self.console.print(blank_line())
-            self.console.print(assistant_response_component(result.response))
-
-    def render_turn(
-        self,
-        prompt_text: str,
-        result: TurnResult,
-        *,
-        status_frame: str = "⠋",
-    ) -> None:
-        """Render a completed prompt + thinking status + steps + response turn."""
-        self._history.append((prompt_text, result, status_frame))
-        self._print_turn(prompt_text, result, status_frame=status_frame)
-
-    def run_live_turn(
-        self,
-        prompt_text: str,
-        handler: Callable[[Callable[[str], None]], TurnResult],
-    ) -> None:
-        """Print the prompt bar, animate the live spinner/steps, then render the response."""
-        self.console.print(user_prompt_component(prompt_text))
-        self.console.print(blank_line())
-
-        steps: list[str] = []
-
-        def build_live_view() -> Group:
-            items: list[ConsoleRenderable] = [status_spinner("Cooking ...")]
-            for step in steps:
-                items.append(blank_line())
-                items.append(step_component(step))
-            return Group(*items)
-
-        with Live(
-            build_live_view(),
-            console=self.console,
-            refresh_per_second=12,
-            transient=True,
-        ) as live:
-
-            def emit_step(step_text: str) -> None:
-                steps.append(step_text)
-                live.update(build_live_view(), refresh=True)
-
-            result = handler(emit_step)
-
-        final_steps = result.steps or steps
-        stored_result = (
-            result
-            if result.steps
-            else TurnResult(
-                steps=list(final_steps),
-                elapsed=result.elapsed,
-                tokens=result.tokens,
-                tools_used=result.tools_used,
-                response=result.response,
-                status_text=result.status_text,
-            )
+        self._transcript_window = Window(
+            content=FormattedTextControl(self._transcript_fragment, show_cursor=False),
+            wrap_lines=False,
+            style="class:canvas",
         )
-        self._history.append((prompt_text, stored_result, "⠒"))
-        self.console.print(status_component(result.status_text, frame_char="⠒"))
-        if final_steps:
-            self.console.print(blank_line())
-            for idx, step in enumerate(final_steps):
-                if idx > 0:
-                    self.console.print(blank_line())
-                self.console.print(step_component(step))
-        self.console.print(done_component(result.elapsed, result.tokens, result.tools_used))
-        if result.response:
-            self.console.print(blank_line())
-            self.console.print(assistant_response_component(result.response))
-        self.console.print(blank_line())
-
-    def render_preview(self) -> None:
-        """Render the exact reference conversation shown in app-preview.png."""
-        self._history.clear()
-        self.start()
-        self.render_turn(
-            PREVIEW_PROMPT,
-            TurnResult(
-                steps=list(PREVIEW_STEPS),
-                elapsed="12.5s",
-                tokens="1k",
-                tools_used=3,
-                response=PREVIEW_RESPONSE,
+        self._dialog_window = Window(
+            content=FormattedTextControl(
+                self._dialog_fragment,
+                show_cursor=False,
+                focusable=True,
             ),
-            status_frame="⠒",
+            dont_extend_height=True,
+            wrap_lines=False,
+            style="class:canvas",
         )
-        self.console.print(blank_line())
-
-    def run_interactive(
-        self,
-        handler: Callable[[str, Callable[[str], None]], TurnResult] | None = None,
-        *,
-        show_preview: bool = False,
-    ) -> None:
-        """Run the interactive prompt loop in the styled terminal UI."""
-        turn_handler = handler or _demo_turn_handler
-        if show_preview:
-            self.render_preview()
-        else:
-            self._history.clear()
-            self.start()
-
-        try:
-            while True:
-                user_input = read_styled_prompt(on_resize_redraw=self.redraw)
-                if user_input is None or user_input in {"/exit", "/quit"}:
-                    break
-                self.run_live_turn(
-                    user_input,
-                    lambda emit, prompt=user_input: turn_handler(prompt, emit),
-                )
-        finally:
-            _restore_terminal_canvas()
-
-
-def _demo_turn_handler(prompt_text: str, emit_step: Callable[[str], None]) -> TurnResult:
-    """Fallback simulated turn handler for UI testing before backend integration."""
-    if "csv" in prompt_text.lower():
-        time.sleep(0.35)
-        emit_step(PREVIEW_STEPS[0])
-        time.sleep(0.35)
-        emit_step(PREVIEW_STEPS[1])
-        time.sleep(0.25)
-        return TurnResult(
-            steps=list(PREVIEW_STEPS),
-            elapsed="12.5s",
-            tokens="1k",
-            tools_used=3,
-            response=PREVIEW_RESPONSE,
+        dialog_bar = VSplit(
+            [
+                Window(width=HORIZONTAL_MARGIN, char=" ", style="class:canvas"),
+                self._dialog_window,
+                Window(width=HORIZONTAL_MARGIN, char=" ", style="class:canvas"),
+            ]
         )
 
-    time.sleep(0.3)
-    step = "Analyzing your request."
-    emit_step(step)
-    time.sleep(0.25)
-    return TurnResult(
-        steps=[step],
-        elapsed="0.6s",
-        tokens="128",
-        tools_used=0,
-        response=f"Received prompt: {prompt_text}",
-    )
+        modal = Condition(lambda: self._approval is not None)
+        root = HSplit(
+            [
+                self._transcript_window,
+                Window(
+                    content=FormattedTextControl(self._hint_fragment, show_cursor=False),
+                    height=1,
+                    dont_extend_height=True,
+                    wrap_lines=False,
+                    style="class:canvas",
+                ),
+                ConditionalContainer(prompt_bar, filter=~modal),
+                ConditionalContainer(dialog_bar, filter=modal),
+                Window(height=1, char=" ", style="class:canvas"),
+            ],
+            style="class:canvas",
+        )
+        return Application(
+            layout=Layout(root),
+            key_bindings=kb,
+            style=style,
+            color_depth=ColorDepth.DEPTH_24_BIT,
+            full_screen=True,
+            mouse_support=False,
+        )
 
+    def _prompt_prefix(self, line_number: int, wrap_count: int) -> FormattedText:
+        marker = PROMPT_PREFIX if (line_number == 0 and wrap_count == 0) else PROMPT_CONTINUATION
+        return FormattedText([("class:prompt-text", marker)])
 
-def main() -> None:
-    """Entry point for running the standalone Ophelia UI preview or interactive shell."""
-    parser = argparse.ArgumentParser(description="Run the Ophelia terminal UI.")
-    parser.add_argument(
-        "--preview",
-        action="store_true",
-        help="Render the reference app-preview conversation before the prompt bar.",
-    )
-    args = parser.parse_args()
-    OpheliaUI().run_interactive(show_preview=args.preview)
+    # ---------------------------------------------------------------- key bindings
 
+    def _build_key_bindings(self) -> KeyBindings:
+        kb = KeyBindings()
+        modal = Condition(lambda: self._approval is not None)
+        empty_prompt = Condition(lambda: self._buffer.text == "")
 
-if __name__ == "__main__":
-    main()
+        @kb.add("enter", filter=~modal)
+        def _submit(event: KeyPressEvent) -> None:
+            text = event.app.current_buffer.text.strip()
+            if not text:
+                return
+            event.app.current_buffer.reset()
+            self._scroll_top = None
+            self._queue.put_nowait(text)
+
+        @kb.add("c-j", filter=~modal)
+        @kb.add("escape", "enter", filter=~modal)
+        def _newline(event: KeyPressEvent) -> None:
+            event.app.current_buffer.insert_text("\n")
+
+        @kb.add("pageup", filter=~modal)
+        def _page_up(event: KeyPressEvent) -> None:
+            self._scroll_by(-self._page())
+
+        @kb.add("pagedown", filter=~modal)
+        def _page_down(event: KeyPressEvent) -> None:
+            self._scroll_by(self._page())
+
+        @kb.add("up", filter=~modal & empty_prompt)
+        def _line_up(event: KeyPressEvent) -> None:
+            self._scroll_by(-1)
+
+        @kb.add("down", filter=~modal & empty_prompt)
+        def _line_down(event: KeyPressEvent) -> None:
+            self._scroll_by(1)
+
+        @kb.add("c-c")
+        @kb.add("c-d")
+        def _quit(event: KeyPressEvent) -> None:
+            # Exit now, and wake the run loop so it does not wait for another prompt.
+            self._queue.put_nowait(None)
+            event.app.exit(result=None)
+
+        def toggle(event: KeyPressEvent) -> None:
+            if self._approval is not None:
+                self._approval.allow = not self._approval.allow
+                self._app.invalidate()
+
+        for key in ("left", "right", "tab", "s-tab"):
+            kb.add(key, filter=modal)(toggle)
+
+        @kb.add("enter", filter=modal)
+        def _accept(event: KeyPressEvent) -> None:
+            self._resolve_approval(self._approval.allow if self._approval else False)
+
+        @kb.add("escape", filter=modal)
+        @kb.add("c-c", filter=modal)
+        def _decline(event: KeyPressEvent) -> None:
+            self._resolve_approval(False)
+
+        @kb.add("y", filter=modal)
+        @kb.add("Y", filter=modal)
+        @kb.add("a", filter=modal)
+        def _approve(event: KeyPressEvent) -> None:
+            self._resolve_approval(True)
+
+        @kb.add("n", filter=modal)
+        @kb.add("N", filter=modal)
+        @kb.add("d", filter=modal)
+        def _reject(event: KeyPressEvent) -> None:
+            self._resolve_approval(False)
+
+        return kb
+
+    def _resolve_approval(self, answer: bool) -> None:
+        approval = self._approval
+        if approval is not None and not approval.future.done():
+            approval.future.set_result(answer)
+
+    # -------------------------------------------------------------------- viewport
+
+    def _size(self) -> tuple[int, int]:
+        size = self._app.output.get_size()
+        return size.columns, size.rows
+
+    def _bottom_rows(self, columns: int) -> int:
+        """Rows taken by the prompt bar, or by the approval box while it is open."""
+        if self._approval is not None:
+            _, _, rows = self._dialog_box()
+            return rows
+        return prompt_rows(self._buffer.text, columns)
+
+    def _body_rows(self, columns: int) -> int:
+        _, rows = self._size()
+        return max(1, rows - self._bottom_rows(columns) - 2)
+
+    def _page(self) -> int:
+        columns, _ = self._size()
+        return max(1, self._body_rows(columns) - 1)
+
+    def _scroll_by(self, delta: int) -> None:
+        columns, _ = self._size()
+        rows = self._body_rows(columns)
+        total = len(self._transcript_lines)
+        max_top = max(0, total - rows)
+        current = visible_top(total, rows, self._scroll_top)
+        target = max(0, min(current + delta, max_top))
+        self._scroll_top = None if target >= max_top else target
+        self._app.invalidate()
+
+    def _hint_fragment(self) -> FormattedText:
+        """Show the scroll position, or how to start a new line while composing."""
+        if self._scroll_top is None:
+            if not self._buffer.text:
+                return FormattedText([])
+            text = "  ↵ sends · ctrl+j or esc+enter starts a new line"
+            return FormattedText([(f"fg:{GRAY_TEXT_COLOR} bg:{BACKGROUND_COLOR}", text)])
+        columns, _ = self._size()
+        rows = self._body_rows(columns)
+        total = len(self._transcript_lines)
+        top = visible_top(total, rows, self._scroll_top)
+        text = f"  ↑ {top} lines above · PgDn or ↓ to return"
+        return FormattedText([(f"fg:{GRAY_TEXT_COLOR} bg:{BACKGROUND_COLOR}", text)])
+
+    def _transcript_fragment(self) -> ANSI:
+        columns, _ = self._size()
+        rows = self._body_rows(columns)
+        text = self._render_transcript(columns)
+        self._transcript_lines = text.split("\n") if text else []
+        top = visible_top(len(self._transcript_lines), rows, self._scroll_top)
+        return ANSI("\n".join(visible_slice(self._transcript_lines, top, rows)))
+
+    # --------------------------------------------------------------------- dialog
+
+    def _dialog_box(self) -> tuple[str, int, int]:
+        """Return the approval box rendered to ANSI, its width and its height."""
+        approval = self._approval
+        if approval is None:
+            return "", 0, 0
+        columns, _ = self._size()
+        width = max(10, columns - HORIZONTAL_MARGIN * 2)
+        text = to_ansi(
+            permission_component(
+                approval.title,
+                approval.body,
+                allow_selected=approval.allow,
+            ),
+            width,
+        )
+        return text, width, text.count("\n") + 1
+
+    def _dialog_fragment(self) -> ANSI:
+        text, _, _ = self._dialog_box()
+        return ANSI(text)

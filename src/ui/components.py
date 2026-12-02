@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from io import StringIO
 from typing import ClassVar
 
 from pygments.style import Style as PygmentsStyle
@@ -18,8 +19,7 @@ from pygments.token import (
     Text as TokenText,
 )
 from rich import box
-from rich.console import ConsoleRenderable, Group
-from rich.layout import Layout
+from rich.console import Console, ConsoleRenderable, Group
 from rich.markdown import Markdown
 from rich.padding import Padding
 from rich.panel import Panel
@@ -46,6 +46,7 @@ FOOTER_TEXT = "Ophelia is an open source CLI developed by Télécom IA"
 PROMPT_PLACEHOLDER = "Ask Ophelia..."
 
 HORIZONTAL_MARGIN = 2
+RESULT_PREVIEW_WIDTH = 110
 
 LOGO_WIDTH = 22
 LOGO_LINES = tuple(
@@ -68,9 +69,6 @@ LOGO_LINES = tuple(
 )
 
 LOGO_HEIGHT = len(LOGO_LINES)
-
-HEADER_HEIGHT = LOGO_HEIGHT + 2
-PROMPT_HEIGHT = 1
 
 
 class OpheliaSyntaxStyle(PygmentsStyle):
@@ -138,6 +136,20 @@ def header_component(model_name: str, context_size: str, quote: str) -> Padding:
     return Padding(grid, (1, HORIZONTAL_MARGIN, 1, HORIZONTAL_MARGIN), style=BG_STYLE)
 
 
+def to_ansi(renderable: ConsoleRenderable, width: int) -> str:
+    """Render a rich renderable to ANSI text at exactly ``width`` columns."""
+    buffer = StringIO()
+    console = Console(
+        file=buffer,
+        width=width,
+        color_system="truecolor",
+        force_terminal=True,
+        highlight=False,
+    )
+    console.print(renderable)
+    return buffer.getvalue().rstrip("\n")
+
+
 def _prompt_bar(text: str, text_color: str) -> Padding:
     """Return a prompt bar aligned flush with the header margins."""
     row = Table.grid(expand=True, padding=(0, 1), pad_edge=False)
@@ -149,11 +161,6 @@ def _prompt_bar(text: str, text_color: str) -> Padding:
     )
     inner = Padding(row, (0, 1, 0, 0), style=PROMPT_BG_STYLE)
     return Padding(inner, (0, HORIZONTAL_MARGIN), style=BG_STYLE)
-
-
-def prompt_component(placeholder: str = PROMPT_PLACEHOLDER) -> Padding:
-    """Return the idle input prompt bar with placeholder text."""
-    return _prompt_bar(placeholder, GRAY_TEXT_COLOR)
 
 
 def user_prompt_component(text: str) -> Padding:
@@ -192,14 +199,46 @@ def step_component(text: str) -> Padding:
     return Padding(row, (0, HORIZONTAL_MARGIN), style=BG_STYLE)
 
 
+def tool_result_component(
+    tool_name: str,
+    result: str,
+    *,
+    max_width: int = RESULT_PREVIEW_WIDTH,
+) -> Padding:
+    """Return a one-line tool result summary, truncating long output."""
+    lines = [line.strip() for line in result.splitlines() if line.strip()]
+    first_line = lines[0] if lines else ""
+    if len(first_line) > max_width:
+        first_line = first_line[: max_width - 1] + "…"
+
+    summary = f"{tool_name}  {first_line}" if first_line else tool_name
+    hidden = len(lines) - 1
+    if hidden > 0:
+        hidden_label = "line" if hidden == 1 else "lines"
+        summary += f"  (+{hidden} more {hidden_label})"
+
+    row = Table.grid(expand=True, padding=(0, 1), pad_edge=False)
+    row.add_column(width=1)
+    row.add_column(ratio=1)
+    row.add_row(
+        Text("⎿", style=f"{GRAY_TEXT_COLOR} on {BACKGROUND_COLOR}"),
+        Text(summary, style=f"{GRAY_TEXT_COLOR} on {BACKGROUND_COLOR}"),
+    )
+    return Padding(row, (0, HORIZONTAL_MARGIN), style=BG_STYLE)
+
+
 def done_component(
     elapsed: str,
-    tokens: str,
-    tools_used: int,
+    tokens: str | None = None,
+    tools_used: int = 0,
 ) -> Padding:
     """Return the completion summary line directly beneath the final step."""
     tool_label = "tool" if tools_used == 1 else "tools"
-    summary = f"Done ({elapsed} • {tokens} Tokens • {tools_used} {tool_label} used)"
+    segments = [elapsed]
+    if tokens:
+        segments.append(f"{tokens} Tokens")
+    segments.append(f"{tools_used} {tool_label} used")
+    summary = f"Done ({' • '.join(segments)})"
     row = Table.grid(expand=True, padding=(0, 1), pad_edge=False)
     row.add_column(width=1)
     row.add_column(ratio=1)
@@ -208,6 +247,44 @@ def done_component(
         Text(summary, style=f"{TEXT_COLOR} on {BACKGROUND_COLOR}"),
     )
     return Padding(row, (0, HORIZONTAL_MARGIN), style=BG_STYLE)
+
+
+def _option_chip(label: str, *, selected: bool) -> Text:
+    """Return one selectable option, filled with the accent colour when picked."""
+    if selected:
+        return Text(f" {label} ", style=f"bold {BACKGROUND_COLOR} on {ACCENT_COLOR}")
+    return Text(f" {label} ", style=f"{GRAY_TEXT_COLOR} on {PROMPT_BACKGROUND_COLOR}")
+
+
+def permission_component(title: str, body: str, *, allow_selected: bool = False) -> Panel:
+    """Return the small themed approval box for one pending tool call."""
+    content = Text(overflow="fold", style=f"{TEXT_COLOR} on {BACKGROUND_COLOR}")
+    for index, line in enumerate(body.strip("\n").splitlines()):
+        if index:
+            content.append("\n")
+        style = f"bold {TEXT_COLOR}" if index == 0 else GRAY_TEXT_COLOR
+        content.append(line, style=style)
+
+    options = Text.assemble(
+        _option_chip("Allow", selected=allow_selected),
+        "   ",
+        _option_chip("Deny", selected=not allow_selected),
+    )
+    hint = Text(
+        "←/→ choose · y allow · n deny · Enter confirm · Esc deny",
+        style=f"{GRAY_TEXT_COLOR} on {BACKGROUND_COLOR}",
+    )
+
+    return Panel(
+        Group(content, Text(""), options, Text(""), hint),
+        title=Text(title, style=f"bold {LOGO_COLOR} on {BACKGROUND_COLOR}"),
+        title_align="left",
+        box=box.SQUARE,
+        border_style=f"{BORDER_COLOR} on {BACKGROUND_COLOR}",
+        style=BG_STYLE,
+        padding=(0, 1),
+        expand=True,
+    )
 
 
 def prose_component(text: str, *, markdown: bool = False) -> Padding:
@@ -303,18 +380,3 @@ def assistant_response_component(content: str) -> Group:
 def blank_line() -> Padding:
     """Return a full-width blank line painted with #121029."""
     return Padding(Text("", style=BG_STYLE), 0, style=BG_STYLE)
-
-
-def home_layout(model_name: str, context_size: str, quote: str) -> Layout:
-    """Return the full-screen home layout: header, prompt, and #121029 canvas."""
-    layout = Layout()
-    layout.split_column(
-        Layout(
-            header_component(model_name, context_size, quote),
-            name="header",
-            size=HEADER_HEIGHT,
-        ),
-        Layout(prompt_component(), name="prompt", size=PROMPT_HEIGHT),
-        Layout(blank_line(), name="body"),
-    )
-    return layout
