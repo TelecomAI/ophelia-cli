@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-ophelia = "src.cli:main"
+ophelia = "src.main:main"
 
 [dependency-groups]
 dev = [
