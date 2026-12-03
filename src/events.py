@@ -11,6 +11,7 @@ class PreToolUse:
     emitted before the agent uses a tool
     """
 
+    id: str
     tool_name: str
     args: dict[str, Any]
 
@@ -21,6 +22,7 @@ class PermissionRequest:
     emitted when permission is requested from the user
     """
 
+    id: str
     tool_name: str
     args: dict[str, Any]
 
@@ -31,6 +33,7 @@ class PostToolUse:
     emitted after a tool is used
     """
 
+    id: str
     tool_name: str
     result: str
 
@@ -39,6 +42,15 @@ class PostToolUse:
 class MessageDisplay:
     """
     emitted for the ui to stream text
+    """
+
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class InvalidContentSchema:
+    """
+    emitted when the content schema is invalid
     """
 
     text: str = ""
@@ -59,6 +71,7 @@ class SubagentStart:
     emitted when a subagent starts
     """
 
+    id: str
     task: str
     effort: str = "medium"
 
@@ -69,6 +82,7 @@ class SubagentStop:
     emitted when a subagent stops
     """
 
+    id: str
     task: str
     result: str
 
@@ -91,6 +105,7 @@ type Event = (
     | SubagentStart
     | SubagentStop
     | Stop
+    | InvalidContentSchema
 )
 
 
