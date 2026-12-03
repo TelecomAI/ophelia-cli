@@ -42,10 +42,20 @@ async def test_dispatch_ignores_listeners_for_other_types():
     assert calls == []
 
 
+class _View:
+    """Minimal view fake for the listeners exercised here."""
+
+    def append_text(self, text: str) -> None:
+        pass
+
+    def end_turn(self, final_text: str | None = None) -> None:
+        pass
+
+
 async def test_register_ui_listeners_registers_every_event_type():
     registry = ListenerRegistry()
 
-    register_ui_listeners(registry)
+    register_ui_listeners(registry, _View())
 
     # Stubs return None, so each dispatch yields exactly one (None) result.
     assert await registry.dispatch(Stop(text="done")) == [None]
