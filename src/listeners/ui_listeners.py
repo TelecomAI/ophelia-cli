@@ -54,9 +54,14 @@ async def on_stop(view: OpheliaView, event: Stop) -> None:
 
 
 async def on_subagent_start(view: OpheliaView, event: SubagentStart) -> None:
-    """Count the sub-agent run and show what it is working on."""
-    view.count_tool()
-    view.set_status(f"Sous-chef: {event.task}")
+    """Count each sub-agent run and show what they are working on."""
+    for _ in event.subagents:
+        view.count_tool()
+    tasks = [subagent.task for subagent in event.subagents]
+    if len(tasks) == 1:
+        view.set_status(f"Sous-chef: {tasks[0]}")
+    else:
+        view.set_status(f"{len(tasks)} sous-chefs: {'; '.join(tasks)}")
 
 
 async def on_subagent_stop(view: OpheliaView, event: SubagentStop) -> None:

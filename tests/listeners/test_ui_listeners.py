@@ -14,6 +14,7 @@ from src.events import (
     Stop,
     SubagentStart,
     SubagentStop,
+    SubagentTask,
     ThinkingDisplay,
 )
 from src.listeners import ListenerRegistry
@@ -117,11 +118,29 @@ async def test_stop_closes_the_turn_with_the_final_text():
 
 async def test_subagent_start_counts_the_run_and_names_the_task():
     view = FakeView()
-    event = SubagentStart(id="1", task="analyse the csv", effort="high")
+    event = SubagentStart(subagents=(SubagentTask(id="1", task="analyse the csv", effort="high"),))
 
     await make_registry(view).dispatch(event)
 
     assert view.calls == [("count_tool", ()), ("set_status", ("Sous-chef: analyse the csv",))]
+
+
+async def test_subagent_start_counts_every_run_and_lists_the_tasks():
+    view = FakeView()
+    event = SubagentStart(
+        subagents=(
+            SubagentTask(id="1", task="analyse the csv"),
+            SubagentTask(id="2", task="write the report", effort="low"),
+        )
+    )
+
+    await make_registry(view).dispatch(event)
+
+    assert view.calls == [
+        ("count_tool", ()),
+        ("count_tool", ()),
+        ("set_status", ("2 sous-chefs: analyse the csv; write the report",)),
+    ]
 
 
 async def test_subagent_stop_renders_under_spawn_agent():
@@ -148,7 +167,7 @@ async def test_every_registered_event_type_produces_a_view_call():
         MessageDisplay(text="m"),
         PreToolUse(id="1", tool_name="read_file", args={}),
         PostToolUse(id="1", tool_name="read_file", result="r"),
-        SubagentStart(id="2", task="t"),
+        SubagentStart(subagents=(SubagentTask(id="2", task="t"),)),
         SubagentStop(id="2", task="t", result="r"),
         InvalidContentSchema(text="i"),
         Stop(text="s"),

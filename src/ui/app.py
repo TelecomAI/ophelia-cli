@@ -132,6 +132,10 @@ class OpheliaApp:
 
     async def ask(self, title: str, body: str) -> bool:
         """Take over the prompt bar with the approval box until the user answers."""
+        # TODO: queue concurrent requests. Parallel sub-agents can call ask() at the
+        # same time; the second call overwrites self._approval and the first one is
+        # never answered (its sub-agent hangs). Wrap the body in an asyncio.Lock
+        # created in __init__ so requests are shown one after the other.
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
         self._approval = _Approval(title=title, body=body, allow=False, future=future)

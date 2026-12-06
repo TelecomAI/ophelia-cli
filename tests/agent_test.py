@@ -28,6 +28,7 @@ from src.events import (
     Stop,
     SubagentStart,
     SubagentStop,
+    SubagentTask,
     ThinkingDisplay,
 )
 from src.prompts import SYSTEM_PROMPT
@@ -95,8 +96,8 @@ async def drive_agent(
     """Drive Agent.run() to completion, answering PermissionRequest, PreToolUse and
     SubagentStart.
 
-    The caller answers PermissionRequest with a list ([True] approves), and PreToolUse
-    or SubagentStart with [result], like EventHandler.process does. Effort is required by Agent.run()
+    The caller answers PermissionRequest with a list ([True] approves), PreToolUse with
+    [result], like EventHandler.process does, and SubagentStart with {id: result}. Effort is required by Agent.run()
     and defaults to "medium" here since the agent has no effort of its own.
     """
     events: list[Event] = []
@@ -113,9 +114,15 @@ async def drive_agent(
 
         if isinstance(event, PermissionRequest):
             pending_send = (permission_responses or {}).get(event.id, [True])
-        elif isinstance(event, PreToolUse | SubagentStart):
-            # The caller runs the tool, or the sub-agent, and answers with [result].
+        elif isinstance(event, PreToolUse):
+            # The caller runs the tool and answers with [result].
             pending_send = [(tool_results or {}).get(event.id, "ok")]
+        elif isinstance(event, SubagentStart):
+            # The caller runs the sub-agents and answers with {id: result}.
+            pending_send = {
+                subagent.id: (tool_results or {}).get(subagent.id, "ok")
+                for subagent in event.subagents
+            }
 
     return events
 
@@ -688,7 +695,7 @@ async def test_run_spawn_asks_permission_then_takes_the_callers_result() -> None
         PermissionRequest(
             id="s1", tool_name="spawn_agent", args={"task": "Inspect", "effort": "high"}
         ),
-        SubagentStart(id="s1", task="Inspect", effort="high"),
+        SubagentStart(subagents=(SubagentTask(id="s1", task="Inspect", effort="high"),)),
         SubagentStop(id="s1", task="Inspect", result="child report"),
         MessageDisplay(text="finished"),
         Stop(text="finished"),
@@ -708,7 +715,9 @@ async def test_run_spawn_defaults_effort_to_medium() -> None:
 
     events = await drive_agent(agent, "delegate")
 
-    assert SubagentStart(id="s1", task="Inspect", effort="medium") in events
+    assert (
+        SubagentStart(subagents=(SubagentTask(id="s1", task="Inspect", effort="medium"),)) in events
+    )
 
 
 async def test_run_denied_spawn_emits_subagent_stop_without_start() -> None:
@@ -779,7 +788,7 @@ async def test_run_handles_regular_and_spawn_calls_in_one_turn() -> None:
         PreToolUse(id="c1", tool_name="read_file", args={"path": "a.py"}),
         PostToolUse(id="c1", tool_name="read_file", result="data"),
         PermissionRequest(id="s1", tool_name="spawn_agent", args={"task": "Inspect"}),
-        SubagentStart(id="s1", task="Inspect", effort="medium"),
+        SubagentStart(subagents=(SubagentTask(id="s1", task="Inspect", effort="medium"),)),
         SubagentStop(id="s1", task="Inspect", result="report"),
         MessageDisplay(text="final"),
         Stop(text="final"),
@@ -883,3 +892,167 @@ async def test_run_non_streaming_with_real_provider_and_mocked_litellm() -> None
     assert mock_acomp.call_args.kwargs["stream"] is False
     assert mock_acomp.call_args.kwargs["reasoning_effort"] == "high"
     assert events == [MessageDisplay(text="hello"), Stop(text="hello")]
+
+
+# ---------------------------------------------------------------------------
+# Agent.run — several sub-agents in one turn (run in parallel by the caller)
+# ---------------------------------------------------------------------------
+
+
+def _spawn(call_id: str, task: str, **extra: Any) -> ToolCall:
+    return ToolCall(id=call_id, name="spawn_agent", arguments={"task": task, **extra})
+
+
+async def test_run_batches_every_approved_spawn_into_one_subagent_start() -> None:
+    calls = [_spawn("s1", "Inspect a"), _spawn("s2", "Inspect b", effort="low")]
+    turns = [
+        [StreamChunk(tool_calls=calls, finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(agent, "delegate", tool_results={"s1": "report a", "s2": "report b"})
+
+    assert events == [
+        PermissionRequest(id="s1", tool_name="spawn_agent", args={"task": "Inspect a"}),
+        PermissionRequest(
+            id="s2", tool_name="spawn_agent", args={"task": "Inspect b", "effort": "low"}
+        ),
+        SubagentStart(
+            subagents=(
+                SubagentTask(id="s1", task="Inspect a", effort="medium"),
+                SubagentTask(id="s2", task="Inspect b", effort="low"),
+            )
+        ),
+        SubagentStop(id="s1", task="Inspect a", result="report a"),
+        SubagentStop(id="s2", task="Inspect b", result="report b"),
+        MessageDisplay(text="done"),
+        Stop(text="done"),
+    ]
+    assert _tool_messages(agent) == [
+        {"role": "tool", "tool_call_id": "s1", "content": "report a"},
+        {"role": "tool", "tool_call_id": "s2", "content": "report b"},
+    ]
+
+
+async def test_run_runs_regular_tools_before_sub_agents_but_keeps_call_order() -> None:
+    calls = [
+        _spawn("s1", "Inspect"),
+        ToolCall(id="c1", name="read_file", arguments={"path": "a.py"}),
+    ]
+    turns = [
+        [StreamChunk(tool_calls=calls, finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(agent, "both", tool_results={"s1": "report", "c1": "data"})
+
+    kinds = [type(e).__name__ for e in events]
+    assert kinds == [
+        "PermissionRequest",  # s1
+        "PermissionRequest",  # c1
+        "PreToolUse",  # c1 runs first
+        "PostToolUse",
+        "SubagentStart",  # then the sub-agent
+        "SubagentStop",
+        "MessageDisplay",
+        "Stop",
+    ]
+    # The history keeps the order in which the model made the calls.
+    assert _tool_messages(agent) == [
+        {"role": "tool", "tool_call_id": "s1", "content": "report"},
+        {"role": "tool", "tool_call_id": "c1", "content": "data"},
+    ]
+
+
+async def test_run_only_starts_approved_spawns_and_stops_every_valid_one() -> None:
+    calls = [_spawn("s1", "Allowed"), _spawn("s2", "Denied"), _spawn("s3", "")]
+    turns = [
+        [StreamChunk(tool_calls=calls, finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(
+        agent, "delegate", permission_responses={"s2": [False]}, tool_results={"s1": "ok1"}
+    )
+
+    starts = [e for e in events if isinstance(e, SubagentStart)]
+    assert starts == [SubagentStart(subagents=(SubagentTask(id="s1", task="Allowed"),))]
+    # The invalid spawn never asks permission and is reported as a PostToolUse.
+    assert [e.id for e in events if isinstance(e, PermissionRequest)] == ["s1", "s2"]
+    assert [(e.id, e.result) for e in events if isinstance(e, SubagentStop)] == [
+        ("s1", "ok1"),
+        ("s2", TOOL_DENIED_RESULT),
+    ]
+    contents = {m["tool_call_id"]: m["content"] for m in _tool_messages(agent)}
+    assert contents["s1"] == "ok1"
+    assert contents["s2"] == TOOL_DENIED_RESULT
+    assert contents["s3"].startswith(INVALID_SPAWN_ARGS_RESULT.format(error=""))
+
+
+async def test_run_without_approved_spawns_yields_no_subagent_start() -> None:
+    turns = [
+        [StreamChunk(tool_calls=[_spawn("s1", "Denied")], finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(agent, "delegate", permission_responses={"s1": None})
+
+    assert not any(isinstance(e, SubagentStart) for e in events)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"s1": "report a"}, ["report a", TOOL_NO_RESULT]),  # s2 missing
+        ({"s1": None, "s2": 7}, [TOOL_NO_RESULT, "7"]),
+        (None, [TOOL_NO_RESULT, TOOL_NO_RESULT]),
+        (["report a", "report b"], [TOOL_NO_RESULT, TOOL_NO_RESULT]),  # not a mapping
+    ],
+)
+async def test_run_reports_missing_sub_agent_results(answer: Any, expected: list[str]) -> None:
+    calls = [_spawn("s1", "a"), _spawn("s2", "b")]
+    turns = [
+        [StreamChunk(tool_calls=calls, finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+    gen = agent.run("delegate", effort="medium")
+
+    await gen.asend(None)  # PermissionRequest s1
+    await gen.asend([True])  # PermissionRequest s2
+    assert isinstance(await gen.asend([True]), SubagentStart)
+    stops = [await gen.asend(answer), await gen.asend(None)]
+    await gen.aclose()
+
+    assert [stop.result for stop in stops] == expected
+    assert [m["content"] for m in _tool_messages(agent)] == expected
+
+
+async def test_run_closed_while_sub_agents_run_keeps_finished_tool_results() -> None:
+    calls = [
+        ToolCall(id="c1", name="read_file", arguments={"path": "a.py"}),
+        _spawn("s1", "a"),
+        _spawn("s2", "b"),
+    ]
+    agent = Agent(
+        provider=make_mock_provider([[StreamChunk(tool_calls=calls, finish_reason="tool_calls")]])
+    )
+    gen = agent.run("delegate", effort="medium")
+
+    await gen.asend(None)  # PermissionRequest c1
+    await gen.asend([True])  # PreToolUse c1
+    await gen.asend(["data"])  # PostToolUse c1
+    await gen.asend(None)  # PermissionRequest s1
+    await gen.asend([True])  # PermissionRequest s2
+    assert isinstance(await gen.asend([True]), SubagentStart)
+    await gen.aclose()
+
+    assert _tool_messages(agent) == [
+        {"role": "tool", "tool_call_id": "c1", "content": "data"},
+        {"role": "tool", "tool_call_id": "s1", "content": TOOL_INTERRUPTED_RESULT},
+        {"role": "tool", "tool_call_id": "s2", "content": TOOL_INTERRUPTED_RESULT},
+    ]
