@@ -2,7 +2,14 @@ import json
 
 import pytest
 
-from src.eval.tasks import DEFAULT_IDS_PATH, read_ids, select_tasks, task_from_row
+from src.eval.tasks import (
+    DEV_IDS_PATH,
+    TEST_IDS_PATH,
+    ids_path_for,
+    read_ids,
+    select_tasks,
+    task_from_row,
+)
 
 
 def make_row(instance_id, repo="owner/project"):
@@ -15,6 +22,7 @@ def make_row(instance_id, repo="owner/project"):
         "version": "1.0",
         "FAIL_TO_PASS": json.dumps(["tests/test_x.py::test_bug"]),
         "PASS_TO_PASS": json.dumps(["tests/test_x.py::test_ok", "tests/test_y.py::test_ok"]),
+        "test_patch": "diff --git a/tests/test_x.py b/tests/test_x.py\n",
         "patch": "diff --git a/x.py b/x.py\n",
     }
 
@@ -25,7 +33,8 @@ def test_task_from_row_parses_test_lists():
     assert task.instance_id == "owner__project-1"
     assert task.fail_to_pass == ("tests/test_x.py::test_bug",)
     assert task.pass_to_pass == ("tests/test_x.py::test_ok", "tests/test_y.py::test_ok")
-    assert task.gold_patch.startswith("diff --git")
+    assert task.test_patch.startswith("diff --git a/tests/")
+    assert task.gold_patch.startswith("diff --git a/x.py")
 
 
 def test_select_tasks_keeps_the_order_of_ids():
@@ -56,8 +65,18 @@ def test_read_ids_rejects_duplicates(tmp_path):
         read_ids(path)
 
 
-def test_committed_id_list_is_valid():
-    ids = read_ids(DEFAULT_IDS_PATH)
+def test_ids_path_for_each_split():
+    assert ids_path_for("test") == TEST_IDS_PATH
+    assert ids_path_for("dev") == DEV_IDS_PATH
+    with pytest.raises(ValueError, match="unknown split"):
+        ids_path_for("train")
 
-    assert len(ids) == 20
-    assert all("__" in i for i in ids)  # SWE-bench ids look like "owner__repo-1234"
+
+def test_committed_id_lists_are_valid():
+    test_ids = read_ids(TEST_IDS_PATH)
+    dev_ids = read_ids(DEV_IDS_PATH)
+
+    assert len(test_ids) == 20
+    assert len(dev_ids) == 23
+    assert all("__" in i for i in test_ids + dev_ids)  # SWE-bench ids look like "owner__repo-1234"
+    assert not set(test_ids) & set(dev_ids)  # we never tune on the tasks we report

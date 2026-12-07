@@ -1,9 +1,15 @@
 """Load the SWE-bench tasks used by the evaluation harness.
 
-The list of tasks lives in ``lite_ids.txt`` (one SWE-bench instance id per line), so that
-everyone evaluates Ophelia on the same tasks. The task contents come from the public
-SWE-bench Lite dataset on Hugging Face, downloaded with the ``datasets`` package
-(install it with ``uv sync --group eval``).
+The tasks are listed in text files (one SWE-bench instance id per line), so that everyone
+evaluates Ophelia on the same tasks:
+
+- ``lite_dev_ids.txt``: the 23 tasks of the SWE-bench Lite dev split, used while improving
+  Ophelia (system prompt, tool descriptions, limits...);
+- ``lite_ids.txt``: 20 tasks of the test split, kept for the final measurement, so that we
+  do not tune Ophelia on the tasks we report.
+
+The task contents come from the public SWE-bench Lite dataset on Hugging Face, downloaded
+with the ``datasets`` package (install it with ``uv sync --group eval``).
 """
 
 import json
@@ -12,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DATASET_NAME = "princeton-nlp/SWE-bench_Lite"
-DEFAULT_IDS_PATH = Path(__file__).with_name("lite_ids.txt")
+TEST_IDS_PATH = Path(__file__).with_name("lite_ids.txt")
+DEV_IDS_PATH = Path(__file__).with_name("lite_dev_ids.txt")
+IDS_PATHS = {"test": TEST_IDS_PATH, "dev": DEV_IDS_PATH}
 
 
 @dataclass(frozen=True)
@@ -26,18 +34,27 @@ class Task:
     version: str  # project version, used by swebench to pick the test environment
     fail_to_pass: tuple[str, ...]  # tests the fix must make pass
     pass_to_pass: tuple[str, ...]  # tests that must keep passing
+    test_patch: str  # adds the FAIL_TO_PASS tests, which do not exist at base_commit
     gold_patch: str  # the developers' real fix, used to check the scorer
 
 
-def load_tasks(ids_path: Path = DEFAULT_IDS_PATH, split: str = "test") -> list[Task]:
+def load_tasks(split: str = "test", ids_path: Path | None = None) -> list[Task]:
     """Download SWE-bench Lite (cached after the first call) and return the chosen tasks."""
     from datasets import load_dataset  # imported here: optional dependency (eval group)
 
+    ids = read_ids(ids_path or ids_path_for(split))
     rows = load_dataset(DATASET_NAME, split=split)
-    return select_tasks(rows, read_ids(ids_path))
+    return select_tasks(rows, ids)
 
 
-def read_ids(path: Path = DEFAULT_IDS_PATH) -> list[str]:
+def ids_path_for(split: str) -> Path:
+    """Return the id list of a split ("test" or "dev")."""
+    if split not in IDS_PATHS:
+        raise ValueError(f"unknown split {split!r}, expected one of {sorted(IDS_PATHS)}")
+    return IDS_PATHS[split]
+
+
+def read_ids(path: Path) -> list[str]:
     """Read instance ids from a text file, skipping blank lines and # comments."""
     ids = []
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -68,6 +85,7 @@ def task_from_row(row: dict) -> Task:
         version=row["version"],
         fail_to_pass=_test_list(row["FAIL_TO_PASS"]),
         pass_to_pass=_test_list(row["PASS_TO_PASS"]),
+        test_patch=row["test_patch"],
         gold_patch=row["patch"],
     )
 
