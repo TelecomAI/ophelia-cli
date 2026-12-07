@@ -5,6 +5,7 @@ from .system_prompt import (
     Environment,
     build_system_prompt,
     default_shell,
+    family_prompt,
     tool_guidelines,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "Environment",
     "build_system_prompt",
     "default_shell",
+    "family_prompt",
     "tool_guidelines",
 ]

@@ -38,6 +38,7 @@ agent = Agent(provider, system_prompt=system_prompt, ...)
 | File | What it holds |
 |---|---|
 | `src/prompts/system_prompt.md` | The main instructions |
+| `src/prompts/families/<family>.md` | Main instructions for one model family, in place of the shared ones |
 | `src/prompts/tools/*.md` | Advice for each tool: `run_bash`, `read_file`, `write_file`, `edit_file`, `spawn_agent` |
 | `src/prompts/system_prompt.py` | `build_system_prompt`, `Environment`, and helpers |
 | `tests/prompts/system_prompt_test.py` | Unit tests for the rules below |
@@ -88,7 +89,7 @@ Each decision below gives the reason for it and where that reason comes from.
 10. **File contents and command output are treated as data.** This defends against prompt injection, which is text in a file or a command's output that tries to give the model orders. OpenAI's harmony format, which gpt-oss models were trained on, ranks tool messages lowest (system, developer, user, assistant, then tool), so this rule matches how the model was trained.
 11. **The prompt text lives in Markdown files.** That keeps prose out of Python code, GitHub shows it readably in pull requests, and the tool files can be included one by one. Codex and OpenCode also keep their prompts in separate files.
 12. **A new `src/prompts/` package instead of editing `src/agent.py`.** The Agent belongs to #11, which is rewriting `agent.py`. On that branch, `system_prompt` is a required argument of the Agent, with no placeholder default. A separate package keeps this work from clashing with #11: whoever creates the Agent calls `build_system_prompt` and passes the result in.
-13. **One prompt for every model, for now.** We have one default model to test against. Codex and OpenCode both keep a separate prompt per model family, so that's the likely next step once we test other models. Add model-specific text only for failures we actually observe.
+13. **A separate prompt per model family, with a shared fallback.** Codex and OpenCode both keep a separate prompt per model family, which is what issue #50 asked to explore. `Provider.model_family` reads the family from the model name (`groq/openai/gpt-oss-120b` is an OpenAI model served through Groq), and `build_system_prompt(family=...)` uses `families/<family>.md` in place of the shared main instructions when that file exists. No family has been tested separately yet, so no file ships and every model still sees the shared instructions — the same rule as before: add model-specific text only for failures we actually observe.
 
 ## Supporting other models
 
@@ -105,15 +106,16 @@ Three things are tuned for `openai/gpt-oss-20b` on Groq:
 - the short length, since stronger models handle longer prompts well;
 - the calm wording of the reminders.
 
-To support more models, keep this shared prompt. Add small additions per model, or per ability (for example "can call several tools at once"), when tests show a model needs them. These abilities should come from the Provider class (#12). `scripts/check_system_prompt.py` takes a `--model` option, so the same scenarios can be run against each model.
+When a model family needs different main instructions, `src/prompts/families/<family>.md` replaces them for that family only; `Provider.model_family` picks the file, and a family without one keeps this shared prompt (see `src/prompts/families/README.md`). `scripts/check_system_prompt.py` takes a `--model` option, so the same scenarios can be run against each model before a family file is added.
 
 ## Validation
 
-**Unit tests** (`uv run python -m pytest tests/prompts`). There are 26 tests. They check that:
+**Unit tests** (`uv run python -m pytest tests/prompts`). There are 43 tests. They check that:
 
 - the main text names no tool, and the prompt mentions only the tools it was given;
 - every known tool has guidelines;
 - unknown or unsafe tool names (such as `../system_prompt`) are ignored;
+- a model family with its own instructions file gets them, in full, in place of the shared ones, while a family without one — or with an unsafe name — keeps the shared instructions;
 - tool order and duplicates don't change the prompt;
 - the Environment section is always last, and only that section changes between machines;
 - the shell reported is the one `run_bash` uses: bash when it finds it, otherwise the system's default shell;

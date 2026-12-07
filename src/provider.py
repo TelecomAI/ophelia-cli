@@ -81,6 +81,11 @@ API_KEY_PREFIXES: tuple[tuple[str, str], ...] = (
 # as an explicit `provider` or a provider-qualified `model`, is available.
 OPENAI_STYLE_KEY_PREFIX = "sk-"
 
+# Model families: who made the model, used to pick a per-family system prompt
+# (see src/prompts/families/README.md). The list grows when testing shows a
+# family needs its own instructions.
+MODEL_FAMILIES: tuple[str, ...] = ("anthropic", "gemini", "google", "groq", "mistral", "openai", "xai")
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -142,6 +147,25 @@ class Provider:
         )
         config = PROVIDER_CONFIGS.get(self.provider)
         self.base_url = base_url if base_url is not None else (config.base_url if config else None)
+
+    @property
+    def model_family(self) -> str:
+        """The family of the underlying model, e.g. ``"openai"`` for GPT models.
+
+        Used to pick a per-family system prompt (see
+        ``src/prompts/families/README.md``). The model name says who made the
+        model: LiteLLM's ``groq/openai/gpt-oss-120b`` routes through Groq, but
+        the model is OpenAI's. The first segment names where the call goes (a
+        provider such as Groq, or the compatibility layer such as Rezel's
+        ``openai``), so a later segment that names a family wins. When no
+        segment does, as for ``openrouter/auto``, the family falls back to the
+        provider.
+        """
+        segments = self.model.split("/")
+        for segment in reversed(segments[:-1]):
+            if segment in MODEL_FAMILIES:
+                return segment
+        return self.provider
 
     @staticmethod
     def _detect_provider_from_key(api_key: str) -> str | None:

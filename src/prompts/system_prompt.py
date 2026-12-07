@@ -2,7 +2,8 @@
 
 The prompt is assembled from three parts, always in this order:
 
-1. The main instructions in ``system_prompt.md``. They never change while Ophelia runs.
+1. The main instructions in ``system_prompt.md`` — or, when the model's family
+   has its own file in ``families/<family>.md``, that family's instructions instead.
 2. Guidelines for each tool the agent really has, from ``tools/<tool_name>.md``.
 3. An Environment section (working directory, operating system, shell, date),
    built when Ophelia starts.
@@ -11,6 +12,12 @@ The order matters. LLM providers such as Groq reuse a cached prompt only when it
 beginning matches exactly, so the parts that never change come first and the details
 that change come last. Tool guidelines are added only for tools the agent can call,
 so the prompt never describes a tool that doesn't exist.
+
+Families differ in how much they follow long instructions, which format they
+read best, and what they already do on their own, which is why a family can
+replace the main instructions (see ``families/README.md``). A family without
+its own file keeps the shared instructions, so nothing changes for models that
+were never tested separately.
 
 See ``docs/system-prompt.md`` for the reasoning behind the prompt's content.
 """
@@ -28,9 +35,11 @@ from src.tools import run_bash as run_bash_tool
 
 PROMPT_DIR = Path(__file__).parent
 TOOL_GUIDELINES_DIR = PROMPT_DIR / "tools"
+FAMILY_PROMPTS_DIR = PROMPT_DIR / "families"
 
-# Tool names are used as file names, so only accept plain snake_case names.
-# This stops a name like "../secrets" from reading a file outside the tools folder.
+# Tool and family names are used as file names, so only accept plain snake_case
+# names. This stops a name like "../secrets" from reading a file outside the
+# tools or families folder.
 _TOOL_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 
 SYSTEM_PROMPT: str = (PROMPT_DIR / "system_prompt.md").read_text(encoding="utf-8").strip()
@@ -104,7 +113,24 @@ def tool_guidelines(tool_name: str) -> str | None:
     return path.read_text(encoding="utf-8").strip()
 
 
-def build_system_prompt(tool_names: Iterable[str], environment: Environment | None = None) -> str:
+def family_prompt(family: str | None) -> str | None:
+    """Return the main instructions written for a model family, or None.
+
+    ``family`` comes from the Provider (``Provider.model_family``), so it is not
+    trusted to be a clean name: anything that is not a plain snake_case name
+    with a file in ``families/`` falls back to the shared instructions.
+    """
+    if not isinstance(family, str) or not _TOOL_NAME_PATTERN.fullmatch(family):
+        return None
+    path = FAMILY_PROMPTS_DIR / f"{family}.md"
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8").strip()
+
+
+def build_system_prompt(
+    tool_names: Iterable[str], environment: Environment | None = None, family: str | None = None
+) -> str:
     """Assemble the full system prompt for an agent that has the given tools.
 
     Args:
@@ -112,10 +138,14 @@ def build_system_prompt(tool_names: Iterable[str], environment: Environment | No
             Passing the agent's tool dictionary works too, since iterating over a
             dictionary gives its keys.
         environment: Machine details to include. Detected automatically when omitted.
+        family: Model family of the agent's model, for example ``"anthropic"``.
+            A family with instructions in ``families/<family>.md`` gets them instead
+            of the main instructions; every other family keeps the shared ones.
 
     Returns:
-        The main instructions, then the guidelines of each tool (sorted by name, so
-        the same tools always give exactly the same text), then the Environment section.
+        The main instructions — or the family's, when it has its own file — then
+        the guidelines of each tool (sorted by name, so the same tools always give
+        exactly the same text), then the Environment section.
     """
     guidelines = []
     for name in sorted(set(tool_names)):
@@ -123,7 +153,7 @@ def build_system_prompt(tool_names: Iterable[str], environment: Environment | No
         if text:
             guidelines.append(text)
 
-    sections = [SYSTEM_PROMPT]
+    sections = [family_prompt(family) or SYSTEM_PROMPT]
     if guidelines:
         sections.append("# Tool guidelines\n\n" + "\n\n".join(guidelines))
     sections.append((environment or Environment.detect()).render())

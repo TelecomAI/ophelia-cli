@@ -53,7 +53,8 @@ class Agent:
 
         Args:
             provider (Provider): The provider to use. The system prompt is built
-                from the tool schemas and the detected environment.
+                from the tool schemas, the detected environment, and the
+                provider's model family.
             tools (list[dict], optional): Tool schemas sent to the provider.
             max_turns (int, optional): Max number of turns. Defaults to 20.
         """
@@ -71,6 +72,7 @@ class Agent:
                 if (tool_name := tool["function"]["name"]) is not None
             ],
             environment=Environment.detect(),
+            family=self.provider.model_family,
         )
         self.max_turns = max_turns
         self.output_schema: type[BaseModel] | dict[str, Any] | None = output_schema

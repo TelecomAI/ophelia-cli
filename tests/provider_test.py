@@ -678,3 +678,52 @@ async def test_stream_preserves_length_finish_reason_for_truncated_tool_argument
     assert len(collected) == 2
     assert collected[-1].finish_reason == "length"
     assert collected[-1].tool_calls == []
+
+
+# --- model family -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("config_key", "expected_family"),
+    [
+        # Providers whose default model belongs to their own family.
+        ("openai", "openai"),
+        ("anthropic", "anthropic"),
+        ("gemini", "gemini"),
+        ("mistral", "mistral"),
+        ("xai", "xai"),
+        # Groq routes but doesn't make models: its default is an OpenAI model.
+        ("groq", "openai"),
+        # OpenRouter picks the model itself, and Rezel serves OpenAI-style ones.
+        ("openrouter", "openrouter"),
+        ("rezel", "openai"),
+    ],
+)
+def test_model_family_of_the_configured_default_models(
+    config_key: str, expected_family: str
+) -> None:
+    provider = Provider(api_key="sk-test", provider=config_key)
+
+    assert provider.model_family == expected_family
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_family"),
+    [
+        ("openai/gpt-4o-mini", "openai"),
+        ("anthropic/claude-sonnet-4-5", "anthropic"),
+        ("gemini/gemini-2.5-flash", "gemini"),
+        ("mistral/mistral-large-latest", "mistral"),
+        ("xai/grok-3-mini", "xai"),
+        # Groq only routes the call; the model is OpenAI's.
+        ("groq/openai/gpt-oss-120b", "openai"),
+        # OpenAI-compatible serving: the model is OpenAI-style either way.
+        ("openai/qwen3-8-27b", "openai"),
+        # A vendor-qualified model behind a gateway names its own family.
+        ("openrouter/mistral/mistral-large-latest", "mistral"),
+    ],
+)
+def test_model_family_comes_from_the_model_name(model: str, expected_family: str) -> None:
+    provider = Provider(api_key="sk-test", model=model)
+
+    assert provider.model_family == expected_family

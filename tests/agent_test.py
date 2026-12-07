@@ -137,6 +137,31 @@ def test_init_sets_defaults_and_system_history() -> None:
     assert agent.history == [{"role": "system", "content": agent.system_prompt}]
 
 
+def test_init_uses_the_model_family_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    # A model family with its own instructions gets them instead of the shared
+    # ones (issue #50); tool guidelines and the Environment section stay.
+    family_text = "You are Ophelia, tuned for Anthropic models."
+    (tmp_path / "anthropic.md").write_text(family_text, encoding="utf-8")
+    monkeypatch.setattr("src.prompts.system_prompt.FAMILY_PROMPTS_DIR", tmp_path)
+    provider = make_mock_provider([])
+    provider.model_family = "anthropic"
+
+    agent = Agent(provider=provider)
+
+    assert agent.system_prompt.startswith(family_text)
+    assert SYSTEM_PROMPT not in agent.system_prompt
+    assert agent.history[0]["content"] is agent.system_prompt
+
+
+def test_init_keeps_the_shared_prompt_for_families_without_one() -> None:
+    provider = make_mock_provider([])
+    provider.model_family = "openai"
+
+    agent = Agent(provider=provider)
+
+    assert agent.system_prompt.startswith(SYSTEM_PROMPT)
+
+
 def test_init_accepts_custom_tools_and_max_turns() -> None:
     provider = make_mock_provider([])
     tools = [{"type": "function", "function": {"name": "read_file"}}]
