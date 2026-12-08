@@ -22,6 +22,9 @@ dev = [
     "pytest-asyncio",
     "ruff",
 ]
+eval = [
+    "datasets>=5.2.0",
+]
 
 [build-system]
 requires = ["hatchling"]
