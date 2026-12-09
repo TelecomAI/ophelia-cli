@@ -1,4 +1,6 @@
-from src.events import Stop, SubagentStart
+import asyncio
+
+from src.events import Stop, SubagentStart, SubagentTask
 
 
 class Runner:
@@ -20,9 +22,27 @@ class Runner:
                     return event.text
 
                 if isinstance(event, SubagentStart):
-                    raise NotImplementedError("Sub-agents not implemented yet")
-
+                    await self.handler.process(event)
+                    results = {}
+                    for task in event.subagents:
+                        results[task.id] = await self._run_subagent(task)
+                    answer = results
+                    continue
                 answer = await self.handler.process(event)
 
         finally:
             await gen.aclose()
+
+    async def _run_subagent(self, task: SubagentTask) -> str:
+        if self.subagent_factory is None:
+            return "Error: sub-agent failed: no factory configured"
+
+        try:
+            child_runner = self.subagent_factory(task)
+            return await child_runner.run(task.task, task.effort)
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:  # noqa: BLE001
+            return f"Error: sub-agent failed: {exc}"
