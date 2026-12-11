@@ -66,6 +66,18 @@ class ThinkingDisplay:
 
 
 @dataclass(frozen=True)
+class ClarificationRequest:
+    """
+    emitted when the agent asks the user a clarifying question (ask_user tool)
+    """
+
+    id: str
+    question: str
+    options: tuple[str, ...]
+    default: str
+
+
+@dataclass(frozen=True)
 class SubagentStart:
     """
     emitted when a subagent starts
@@ -100,6 +112,7 @@ type Event = (
     PreToolUse
     | PermissionRequest
     | PostToolUse
+    | ClarificationRequest
     | MessageDisplay
     | ThinkingDisplay
     | SubagentStart
@@ -128,6 +141,9 @@ class EventHandler:
         - PermissionRequest: returns [True] if the tool needs no approval. Otherwise
           returns the PermissionRequest listeners' answers, e.g. [True] or [False].
         - PreToolUse: notifies the listeners, runs the tool, and returns [result].
+        - ClarificationRequest: returns the listeners' answer to the question, e.g.
+          [answer]. Without a listener, no result is returned and the agent reports
+          the missing answer to the model.
         - Any other event: returns the listeners' results, or None if every result is None.
 
         Args:
@@ -145,6 +161,10 @@ class EventHandler:
             await self.listener_registry.dispatch(event)
             result = await self.tool_registry.execute(event.tool_name, event.args)
             return [result]
+
+        if isinstance(event, ClarificationRequest):
+            answers = await self.listener_registry.dispatch(event)
+            return self._none_if_empty(answers)
 
         return self._none_if_empty(await self.listener_registry.dispatch(event))
 

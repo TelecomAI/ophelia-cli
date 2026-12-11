@@ -16,7 +16,7 @@ from src.prompts import system_prompt as system_prompt_module
 from src.tools import run_bash as run_bash_tool
 
 # The tools Ophelia has or is about to get. Each of them needs a guidelines file.
-KNOWN_TOOLS = ["edit_file", "read_file", "run_bash", "spawn_agent", "write_file"]
+KNOWN_TOOLS = ["ask_user", "edit_file", "read_file", "run_bash", "spawn_agent", "write_file"]
 
 ENVIRONMENT = Environment(
     working_directory="/home/dev/project",

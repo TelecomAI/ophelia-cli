@@ -1,6 +1,6 @@
-from src.events import MessageDisplay, Stop
+from src.events import ClarificationRequest, MessageDisplay, Stop
 from src.listeners import ListenerRegistry
-from src.listeners.ui_listeners import register_ui_listeners
+from src.listeners.ui_listeners import on_clarification_request, register_ui_listeners
 
 
 async def test_dispatch_with_no_listeners_returns_empty_list():
@@ -48,5 +48,20 @@ async def test_register_ui_listeners_registers_every_event_type():
     register_ui_listeners(registry)
 
     # Stubs return None, so each dispatch yields exactly one (None) result.
+    # The ask-user placeholder returns the default answer, not None.
     assert await registry.dispatch(Stop(text="done")) == [None]
     assert await registry.dispatch(MessageDisplay(text="hi")) == [None]
+    assert await registry.dispatch(
+        ClarificationRequest(
+            id="q1", question="Which file?", options=("a.py", "b.py"), default="a.py"
+        )
+    ) == ["a.py"]
+
+
+async def test_clarification_placeholder_returns_the_default_answer():
+    answer = await on_clarification_request(
+        ClarificationRequest(
+            id="q1", question="Which file?", options=("a.py", "b.py"), default="b.py"
+        )
+    )
+    assert answer == "b.py"

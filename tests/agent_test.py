@@ -10,6 +10,8 @@ import pytest
 from pydantic import BaseModel
 
 from src.agent import (
+    ASK_USER_NO_ANSWER_RESULT,
+    INVALID_ASK_USER_ARGS_RESULT,
     INVALID_SPAWN_ARGS_RESULT,
     MAX_TURNS_MESSAGE,
     MAX_TURNS_SUMMARY_PROMPT,
@@ -19,6 +21,7 @@ from src.agent import (
     Agent,
 )
 from src.events import (
+    ClarificationRequest,
     Event,
     InvalidContentSchema,
     MessageDisplay,
@@ -32,6 +35,7 @@ from src.events import (
 )
 from src.prompts import SYSTEM_PROMPT
 from src.provider import PROVIDER_CONFIGS, Provider, ProviderResponse, StreamChunk, ToolCall
+from src.tools.ask_user import SCHEMA as ASK_USER_SCHEMA
 from src.tools.spawn_agent import SCHEMA as SPAWN_AGENT_SCHEMA
 
 
@@ -113,8 +117,9 @@ async def drive_agent(
 
         if isinstance(event, PermissionRequest):
             pending_send = (permission_responses or {}).get(event.id, [True])
-        elif isinstance(event, PreToolUse | SubagentStart):
-            # The caller runs the tool, or the sub-agent, and answers with [result].
+        elif isinstance(event, PreToolUse | SubagentStart | ClarificationRequest):
+            # The caller runs the tool, runs the sub-agent, or answers the
+            # clarifying question, and answers with [result].
             pending_send = [(tool_results or {}).get(event.id, "ok")]
 
     return events
@@ -883,3 +888,150 @@ async def test_run_non_streaming_with_real_provider_and_mocked_litellm() -> None
     assert mock_acomp.call_args.kwargs["stream"] is False
     assert mock_acomp.call_args.kwargs["reasoning_effort"] == "high"
     assert events == [MessageDisplay(text="hello"), Stop(text="hello")]
+
+
+# ---------------------------------------------------------------------------
+# Agent.run — ask_user tool calls (the caller asks the user)
+# ---------------------------------------------------------------------------
+
+
+async def test_run_ask_user_asks_permission_then_takes_the_callers_answer() -> None:
+    ask = ToolCall(
+        id="q1",
+        name="ask_user",
+        arguments={"question": "Which file?", "options": ["a.py", "b.py"], "default": "a.py"},
+    )
+    turns = [
+        [StreamChunk(tool_calls=[ask], finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns), tools=[ASK_USER_SCHEMA])
+
+    events = await drive_agent(agent, "fix it", tool_results={"q1": "b.py"})
+
+    assert events == [
+        PermissionRequest(
+            id="q1",
+            tool_name="ask_user",
+            args={"question": "Which file?", "options": ["a.py", "b.py"], "default": "a.py"},
+        ),
+        ClarificationRequest(
+            id="q1", question="Which file?", options=("a.py", "b.py"), default="a.py"
+        ),
+        PostToolUse(id="q1", tool_name="ask_user", result="b.py"),
+        MessageDisplay(text="done"),
+        Stop(text="done"),
+    ]
+    assert _tool_messages(agent) == [{"role": "tool", "tool_call_id": "q1", "content": "b.py"}]
+
+
+async def test_run_ask_user_without_an_answer_reports_the_missing_answer() -> None:
+    ask = ToolCall(
+        id="q1",
+        name="ask_user",
+        arguments={"question": "Which file?", "options": ["a.py"], "default": "a.py"},
+    )
+    turns = [
+        [StreamChunk(tool_calls=[ask], finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(agent, "fix it", tool_results={"q1": ""})
+
+    assert _tool_messages(agent) == [
+        {"role": "tool", "tool_call_id": "q1", "content": ASK_USER_NO_ANSWER_RESULT}
+    ]
+    assert events[-1] == Stop(text="done")
+
+
+async def test_run_denied_ask_user_is_reported_as_denied() -> None:
+    ask = ToolCall(
+        id="q1",
+        name="ask_user",
+        arguments={"question": "Which file?", "options": ["a.py"], "default": "a.py"},
+    )
+    turns = [
+        [StreamChunk(tool_calls=[ask], finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(agent, "fix it", permission_responses={"q1": [False]})
+
+    assert not any(isinstance(e, ClarificationRequest) for e in events)
+    assert _tool_messages(agent) == [
+        {"role": "tool", "tool_call_id": "q1", "content": TOOL_DENIED_RESULT}
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"question": "Which file?", "options": [], "default": "a.py"},
+        {"question": "Which file?", "options": "a.py", "default": "a.py"},
+        {"question": "Which file?", "options": ["a.py"], "default": "b.py"},
+        {"question": "   ", "options": ["a.py"], "default": "a.py"},
+        {"question": "Which file?", "options": ["a.py"], "default": 1},
+        {"question": "Which file?", "options": ["a.py"], "default": "a.py", "unexpected": True},
+    ],
+)
+async def test_run_invalid_ask_user_arguments_are_reported_without_permission(
+    arguments: dict[str, Any],
+) -> None:
+    ask = ToolCall(id="q1", name="ask_user", arguments=arguments)
+    turns = [
+        [StreamChunk(tool_calls=[ask], finish_reason="tool_calls")],
+        [StreamChunk(content="done", finish_reason="stop")],
+    ]
+    agent = Agent(provider=make_mock_provider(turns))
+
+    events = await drive_agent(agent, "fix it")
+
+    assert len(events) == 3
+    post = events[0]
+    assert isinstance(post, PostToolUse)
+    assert post.tool_name == "ask_user"
+    assert post.result.startswith(INVALID_ASK_USER_ARGS_RESULT.format(error=""))
+    assert events[1:] == [MessageDisplay(text="done"), Stop(text="done")]
+    assert _tool_messages(agent) == [{"role": "tool", "tool_call_id": "q1", "content": post.result}]
+
+
+async def test_run_handles_regular_and_ask_user_calls_in_one_turn() -> None:
+    regular = ToolCall(id="c1", name="read_file", arguments={"file_path": "a.py"})
+    ask = ToolCall(
+        id="q1",
+        name="ask_user",
+        arguments={"question": "Which file?", "options": ["a.py"], "default": "a.py"},
+    )
+    provider = make_complete_provider(
+        [
+            ProviderResponse(content="", model="m", tool_calls=[regular, ask]),
+            ProviderResponse(content="final", model="m"),
+        ]
+    )
+    agent = Agent(provider=provider)
+
+    events = await drive_agent(
+        agent, "do both", stream=False, tool_results={"c1": "data", "q1": "a.py"}
+    )
+
+    assert events == [
+        PermissionRequest(id="c1", tool_name="read_file", args={"file_path": "a.py"}),
+        PreToolUse(id="c1", tool_name="read_file", args={"file_path": "a.py"}),
+        PostToolUse(id="c1", tool_name="read_file", result="data"),
+        PermissionRequest(
+            id="q1",
+            tool_name="ask_user",
+            args={"question": "Which file?", "options": ["a.py"], "default": "a.py"},
+        ),
+        ClarificationRequest(id="q1", question="Which file?", options=("a.py",), default="a.py"),
+        PostToolUse(id="q1", tool_name="ask_user", result="a.py"),
+        MessageDisplay(text="final"),
+        Stop(text="final"),
+    ]
+    assert _tool_messages(agent) == [
+        {"role": "tool", "tool_call_id": "c1", "content": "data"},
+        {"role": "tool", "tool_call_id": "q1", "content": "a.py"},
+    ]

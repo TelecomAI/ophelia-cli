@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from src.events import (
+    ClarificationRequest,
     Event,
     InvalidContentSchema,
     MessageDisplay,
@@ -19,6 +20,7 @@ from src.events import (
 )
 from src.prompts import Environment, build_system_prompt
 from src.provider import Provider, ToolCall
+from src.tools.ask_user import validate_ask_user_args
 from src.tools.spawn_agent import VALID_EFFORTS, validate_spawn_agent_args
 
 MAX_TURNS_MESSAGE = "Maximum agent turns reached ({max_turns})."
@@ -26,6 +28,8 @@ TOOL_DENIED_RESULT = "Tool call denied by user"
 TOOL_NO_RESULT = "Error: the tool call returned no result."
 TOOL_INTERRUPTED_RESULT = "Error: the tool call was interrupted before it returned a result."
 INVALID_SPAWN_ARGS_RESULT = "Error: invalid spawn_agent arguments: {error}"
+INVALID_ASK_USER_ARGS_RESULT = "Error: invalid ask_user arguments: {error}"
+ASK_USER_NO_ANSWER_RESULT = "Error: the user did not answer the clarifying question."
 MAX_TURNS_SUMMARY_PROMPT = (
     "You have reached the maximum number of turns ({max_turns}) and cannot call any more "
     "tools. Reply now with a short summary of what you did, what is left to do, and any "
@@ -119,23 +123,32 @@ class Agent:
             try:
                 for tool_call in tool_calls:
                     is_spawn = tool_call.name == "spawn_agent"
+                    is_ask = tool_call.name == "ask_user"
                     task, effort_arg = "", ""
-                    invalid_spawn: str | None = None
+                    question, options, default = "", (), ""
+                    invalid_args: str | None = None
                     if is_spawn:
                         try:
                             task, effort_arg = validate_spawn_agent_args(**tool_call.arguments)
                         except (TypeError, ValueError) as exc:
-                            invalid_spawn = INVALID_SPAWN_ARGS_RESULT.format(error=exc)
+                            invalid_args = INVALID_SPAWN_ARGS_RESULT.format(error=exc)
+                    elif is_ask:
+                        try:
+                            question, options, default = validate_ask_user_args(
+                                **tool_call.arguments
+                            )
+                        except (TypeError, ValueError) as exc:
+                            invalid_args = INVALID_ASK_USER_ARGS_RESULT.format(error=exc)
 
-                    if invalid_spawn is not None:
+                    if invalid_args is not None:
                         # Nothing can run: report the error to the model without
                         # asking for permission or starting a sub-agent.
                         self.history.append(
-                            {"role": "tool", "tool_call_id": tool_call.id, "content": invalid_spawn}
+                            {"role": "tool", "tool_call_id": tool_call.id, "content": invalid_args}
                         )
                         answered += 1
                         yield PostToolUse(
-                            id=tool_call.id, tool_name=tool_call.name, result=invalid_spawn
+                            id=tool_call.id, tool_name=tool_call.name, result=invalid_args
                         )
                         continue
 
@@ -149,11 +162,15 @@ class Agent:
                     )
 
                     if approved:
-                        # The caller runs the tool (or the sub-agent) and answers
-                        # with [result].
+                        # The caller runs the tool (or the sub-agent, or asks the
+                        # user) and answers with [result].
                         if is_spawn:
                             pre_event: Event = SubagentStart(
                                 id=tool_call.id, task=task, effort=effort_arg
+                            )
+                        elif is_ask:
+                            pre_event = ClarificationRequest(
+                                id=tool_call.id, question=question, options=options, default=default
                             )
                         else:
                             pre_event = PreToolUse(
@@ -162,7 +179,16 @@ class Agent:
                                 args=tool_call.arguments,
                             )
                         tool_answers = yield pre_event
-                        result = str(tool_answers[0]) if tool_answers else TOOL_NO_RESULT
+                        if is_ask:
+                            # An unanswered question is not a valid answer: the
+                            # model gets an explicit error instead of an empty string.
+                            result = (
+                                str(tool_answers[0])
+                                if tool_answers and str(tool_answers[0]).strip()
+                                else ASK_USER_NO_ANSWER_RESULT
+                            )
+                        else:
+                            result = str(tool_answers[0]) if tool_answers else TOOL_NO_RESULT
                     else:
                         result = TOOL_DENIED_RESULT
 
