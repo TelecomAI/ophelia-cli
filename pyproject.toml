@@ -24,6 +24,7 @@ dev = [
 ]
 eval = [
     "datasets>=5.2.0",
+    "swebench>=5.0.2",
 ]
 
 [build-system]

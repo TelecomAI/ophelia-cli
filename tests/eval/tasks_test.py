@@ -24,6 +24,7 @@ def make_row(instance_id, repo="owner/project"):
         "PASS_TO_PASS": json.dumps(["tests/test_x.py::test_ok", "tests/test_y.py::test_ok"]),
         "test_patch": "diff --git a/tests/test_x.py b/tests/test_x.py\n",
         "patch": "diff --git a/x.py b/x.py\n",
+        "image": f"swebench/sweb.eval.x86_64.{instance_id.replace('__', '_1776_')}:latest",
     }
 
 
@@ -35,6 +36,7 @@ def test_task_from_row_parses_test_lists():
     assert task.pass_to_pass == ("tests/test_x.py::test_ok", "tests/test_y.py::test_ok")
     assert task.test_patch.startswith("diff --git a/tests/")
     assert task.gold_patch.startswith("diff --git a/x.py")
+    assert task.image == "swebench/sweb.eval.x86_64.owner_1776_project-1:latest"
 
 
 def test_select_tasks_keeps_the_order_of_ids():
