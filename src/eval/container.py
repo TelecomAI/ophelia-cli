@@ -32,9 +32,19 @@ _TIMEOUT_EXIT_CODES = (124, 137)
 _KILL_AFTER = 5  # seconds between timeout's SIGTERM and its SIGKILL
 _HOST_MARGIN = 30  # extra seconds the host waits before giving up on `exec` itself
 _FILE_TIMEOUT = 60  # seconds to read or write one file
-# Limits so that a fork bomb or a test eating all the memory cannot bring the laptop down.
-# The scorer's containers (started by swebench) have no such limit.
-RESOURCE_LIMITS = ["--memory", "4g", "--pids-limit", "1024"]
+# Limits so that a fork bomb or a test eating all the memory cannot bring the laptop down,
+# and no Linux capabilities nor privilege escalation (e.g. via sudo or setuid binaries)
+# for the code the LLM runs. The scorer's containers (started by swebench) have none of this.
+RESOURCE_LIMITS = [
+    "--memory",
+    "4g",
+    "--pids-limit",
+    "1024",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+]
 LABEL = "ophelia-eval"  # on every container we start: `docker rm -f $(docker ps -aq -f label=…)`
 
 # These options make the patch independent of the repository's git config, which the agent

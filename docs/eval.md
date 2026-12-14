@@ -48,7 +48,7 @@ async with await Container.start(task.image) as container:  # history cleaned he
 ```
 
 `await remove_leftovers()` removes the containers left by a crash (label `ophelia-eval`).
-Limits per container: 4 GB of memory, 1024 processes.
+Limits per container: 4 GB of memory, 1024 processes, no Linux capabilities, no privilege escalation.
 
 The container has no network; Ophelia stays on the host to reach the LLM API. Commands get
 their time limit inside the container (GNU `timeout`). Set `OPHELIA_CONTAINER_ENGINE` to

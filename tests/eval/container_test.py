@@ -54,6 +54,8 @@ async def test_start_runs_a_container_without_network(fake_run):
     assert argv[:2] == ["docker", "run"]
     assert argv[argv.index("--network") + 1] == "none"
     assert argv[argv.index("--memory") + 1] == "4g"
+    assert argv[argv.index("--cap-drop") + 1] == "ALL"
+    assert argv[argv.index("--security-opt") + 1] == "no-new-privileges"
     assert argv[-3:] == ["docker.io/some/image:latest", "sleep", "infinity"]
     assert c.container_id == "abc123"
     assert "git remote remove" in fake.calls[1][0][-1]  # the history is cleaned at once
