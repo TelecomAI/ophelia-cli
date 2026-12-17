@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from src.provider import (
     PROVIDER_CONFIGS,
     Provider,
+    ProviderConfig,
     ProviderResponse,
     StreamChunk,
     ToolCall,
@@ -265,19 +266,20 @@ def test_init_rezel_allows_base_url_override() -> None:
     assert provider.base_url == "http://localhost:9000/v1"
 
 
-async def test_complete_forwards_rezel_base_url_to_litellm() -> None:
+async def test_complete_forwards_rezel_base_url_and_maps_medium_effort() -> None:
     provider = Provider(api_key="sk-rezel", provider="rezel", model="qwen3-8-27b")
 
     with patch(
         "src.provider.acompletion",
         new=AsyncMock(return_value=make_completion_response(content="ok")),
     ) as mock_acomp:
-        await provider.complete([{"role": "user", "content": "hi"}])
+        await provider.complete([{"role": "user", "content": "hi"}], reasoning_effort="medium")
 
     call_kwargs = mock_acomp.call_args.kwargs
     assert call_kwargs["model"] == "openai/qwen3-8-27b"
     assert call_kwargs["base_url"] == "https://ia.rezel.net/api"
     assert call_kwargs["api_key"] == "sk-rezel"
+    assert call_kwargs["reasoning_effort"] == "high"
 
 
 @pytest.mark.parametrize("bad_key", ["", "   "])
@@ -493,6 +495,54 @@ def test_build_kwargs_omits_unset_optional_values() -> None:
     }
 
 
+def test_build_kwargs_passes_reasoning_effort_unchanged_by_default() -> None:
+    provider = Provider(api_key="sk-test", model="openai/gpt-4o-mini")
+    messages = [{"role": "user", "content": "hi"}]
+
+    kwargs = provider._build_kwargs(
+        messages, None, None, None, stream=False, reasoning_effort="medium"
+    )
+
+    assert kwargs["reasoning_effort"] == "medium"
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [("low", "low"), ("medium", "high"), ("high", "high")],
+)
+def test_build_kwargs_maps_reasoning_effort_for_rezel(effort: str, expected: str) -> None:
+    provider = Provider(api_key="sk-rezel", provider="rezel", model="qwen3-8-27b")
+    messages = [{"role": "user", "content": "hi"}]
+
+    kwargs = provider._build_kwargs(
+        messages, None, None, None, stream=True, reasoning_effort=effort
+    )
+
+    assert kwargs["reasoning_effort"] == expected
+
+
+def test_build_kwargs_maps_reasoning_effort_from_provider_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        PROVIDER_CONFIGS,
+        "mapped",
+        ProviderConfig(
+            env_var="MAPPED_API_KEY",
+            default_model="mapped/model",
+            effort_map={"low": "low", "medium": "high", "high": "high"},
+        ),
+    )
+    provider = Provider(api_key="key", provider="mapped")
+    messages = [{"role": "user", "content": "hi"}]
+
+    kwargs = provider._build_kwargs(
+        messages, None, None, None, stream=False, reasoning_effort="medium"
+    )
+
+    assert kwargs["reasoning_effort"] == "high"
+
+
 def test_build_kwargs_includes_optional_and_zero_temperature() -> None:
     provider = Provider(
         api_key="sk-test",
@@ -592,6 +642,26 @@ async def test_stream_yields_text_and_reasoning_and_skips_empty_choices() -> Non
         StreamChunk(content="Hello ", reasoning="", finish_reason=None, tool_calls=[]),
         StreamChunk(content="world", reasoning="", finish_reason="stop", tool_calls=[]),
     ]
+
+
+async def test_stream_forwards_rezel_request_with_mapped_effort() -> None:
+    provider = Provider(api_key="sk-rezel", provider="rezel", model="qwen3-8-27b")
+    chunks = [make_stream_chunk(content="ok", finish_reason="stop")]
+
+    with patch(
+        "src.provider.acompletion",
+        new=AsyncMock(return_value=async_iter(chunks)),
+    ) as mock_acomp:
+        collected = [
+            chunk
+            async for chunk in provider.stream(
+                [{"role": "user", "content": "hi"}], reasoning_effort="medium"
+            )
+        ]
+
+    assert mock_acomp.call_args.kwargs["base_url"] == "https://ia.rezel.net/api"
+    assert mock_acomp.call_args.kwargs["reasoning_effort"] == "high"
+    assert [chunk.content for chunk in collected] == ["ok"]
 
 
 async def test_stream_assembles_multi_chunk_and_parallel_tool_calls() -> None:

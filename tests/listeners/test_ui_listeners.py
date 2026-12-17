@@ -4,6 +4,8 @@ A FakeView records every call, so these tests assert the listener contract witho
 terminal, a prompt_toolkit app, or an agent.
 """
 
+from unittest.mock import MagicMock
+
 from src.events import (
     EventHandler,
     InvalidContentSchema,
@@ -24,6 +26,8 @@ from src.listeners.approval_listener import (
     register_approval_listener,
 )
 from src.listeners.ui_listeners import register_ui_listeners
+from src.main import build_runner
+from src.provider import Provider
 from src.tools import PermissionPolicy, ToolRegistry
 
 Call = tuple[str, tuple[object, ...]]
@@ -122,7 +126,11 @@ async def test_subagent_start_counts_the_run_and_names_the_task():
 
     await make_registry(view).dispatch(event)
 
-    assert view.calls == [("count_tool", ()), ("set_status", ("Sous-chef: analyse the csv",))]
+    assert view.calls == [
+        ("count_tool", ()),
+        ("append_note", ("Sous-chef: analyse the csv",)),
+        ("set_status", ("Sous-chef: analyse the csv",)),
+    ]
 
 
 async def test_subagent_start_counts_every_run_and_lists_the_tasks():
@@ -138,8 +146,60 @@ async def test_subagent_start_counts_every_run_and_lists_the_tasks():
 
     assert view.calls == [
         ("count_tool", ()),
+        ("append_note", ("Sous-chef: analyse the csv",)),
         ("count_tool", ()),
+        ("append_note", ("Sous-chef: write the report",)),
         ("set_status", ("2 sous-chefs: analyse the csv; write the report",)),
+    ]
+
+
+async def test_child_handler_sends_nothing_to_the_view_except_approval():
+    view = FakeView(approve=True)
+    runner = build_runner(MagicMock(spec=Provider), view)
+    assert runner.subagent_factory is not None
+
+    child = runner.subagent_factory(
+        SubagentTask(id="child_1", task="inspect the project", effort="low")
+    )
+
+    assert child.subagent_factory is None
+    assert child.agent.provider is runner.agent.provider
+    assert child.agent.max_turns == runner.agent.max_turns
+    assert child.agent.output_schema is None
+    assert child.handler.tool_registry is not runner.handler.tool_registry
+    assert child.handler.listener_registry is not runner.handler.listener_registry
+    parent_tools = {tool["function"]["name"] for tool in runner.agent.tools}
+    child_tools = {tool["function"]["name"] for tool in child.agent.tools}
+    assert "spawn_agent" in parent_tools
+    assert child_tools == parent_tools - {"spawn_agent"}
+
+    events = [
+        ThinkingDisplay(text="thinking"),
+        MessageDisplay(text="message"),
+        PreToolUse(id="call_1", tool_name="unknown", args={}),
+        PostToolUse(id="call_1", tool_name="read_file", result="result"),
+        SubagentStart(subagents=(SubagentTask(id="child_2", task="nested"),)),
+        SubagentStop(id="child_2", task="nested", result="done"),
+        InvalidContentSchema(text="invalid"),
+        Stop(text="done"),
+    ]
+    for event in events:
+        await child.handler.process(event)
+
+    assert view.calls == []
+
+    unrestricted = await child.handler.process(
+        PermissionRequest(id="call_2", tool_name="read_file", args={})
+    )
+    assert unrestricted == [True]
+    assert view.calls == []
+
+    restricted = await child.handler.process(
+        PermissionRequest(id="call_3", tool_name="run_bash", args={"command": "ls"})
+    )
+    assert restricted == [True]
+    assert view.calls == [
+        ("confirm", (CONFIRM_TITLE, "Tool: run_bash\nArguments: {'command': 'ls'}"))
     ]
 
 

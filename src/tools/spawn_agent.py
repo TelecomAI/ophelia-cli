@@ -1,7 +1,8 @@
 """Schema and helper utilities for the ``spawn_agent`` tool.
 
-Actual sub-agent instantiation and concurrent execution happen inside
-``Agent._run_subagents()`` (Issue #11).
+The Runner starts approved sub-agents through its ``subagent_factory`` and runs them
+in parallel when it receives a ``SubagentStart`` event. This module only defines the
+tool schema and validates its arguments.
 """
 
 from collections.abc import Mapping
@@ -17,7 +18,8 @@ SCHEMA: dict[str, Any] = {
         "description": (
             "Spawn a sub-agent with a fresh conversation context to handle a "
             "self-contained subtask independently and return its report. "
-            "Sub-agents auto-approve tool calls and can run in parallel."
+            "Sub-agents run in parallel, ask the user for approval before using "
+            "restricted tools, and must work on separate files."
         ),
         "parameters": {
             "type": "object",

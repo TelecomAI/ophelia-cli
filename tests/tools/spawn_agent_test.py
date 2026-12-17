@@ -46,6 +46,16 @@ def test_schema_is_json_serializable() -> None:
     assert json.loads(serialized) == SCHEMA
 
 
+def test_schema_description_mentions_parallel_approval_and_separate_files() -> None:
+    """Verify the tool description no longer promises auto-approval."""
+    description = SCHEMA["function"]["description"]
+
+    assert "auto-approve" not in description
+    assert "parallel" in description
+    assert "ask the user for approval" in description
+    assert "separate files" in description
+
+
 def test_validate_args_with_defaults() -> None:
     """Verify valid `task` uses DEFAULT_EFFORT ('medium') when `effort` is omitted or None."""
     assert validate_spawn_agent_args("Inspect src/cli.py") == ("Inspect src/cli.py", "medium")

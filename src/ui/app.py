@@ -100,6 +100,7 @@ class OpheliaApp:
         self._scroll_top: int | None = None
         self._transcript_lines: list[str] = []
         self._approval: _Approval | None = None
+        self._approval_lock = asyncio.Lock()
 
         self._app = self._build()
 
@@ -131,22 +132,24 @@ class OpheliaApp:
         self._app.invalidate()
 
     async def ask(self, title: str, body: str) -> bool:
-        """Take over the prompt bar with the approval box until the user answers."""
-        # TODO: queue concurrent requests. Parallel sub-agents can call ask() at the
-        # same time; the second call overwrites self._approval and the first one is
-        # never answered (its sub-agent hangs). Wrap the body in an asyncio.Lock
-        # created in __init__ so requests are shown one after the other.
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[bool] = loop.create_future()
-        self._approval = _Approval(title=title, body=body, allow=False, future=future)
-        self._app.layout.focus(self._dialog_window)
-        self._app.invalidate()
-        try:
-            return await future
-        finally:
-            self._approval = None
-            self._app.layout.focus(self._buffer)
+        """Take over the prompt bar with the approval box until the user answers.
+
+        Concurrent requests wait for the current approval box to close, so parallel
+        sub-agents get their answers one after the other instead of overwriting the
+        open dialog.
+        """
+        async with self._approval_lock:
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[bool] = loop.create_future()
+            self._approval = _Approval(title=title, body=body, allow=False, future=future)
+            self._app.layout.focus(self._dialog_window)
             self._app.invalidate()
+            try:
+                return await future
+            finally:
+                self._approval = None
+                self._app.layout.focus(self._buffer)
+                self._app.invalidate()
 
     # --------------------------------------------------------------------- layout
 
