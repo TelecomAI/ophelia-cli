@@ -1,5 +1,5 @@
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +15,7 @@ from src.events import (
     Stop,
     SubagentStart,
     SubagentStop,
+    SubagentTask,
     ThinkingDisplay,
 )
 from src.prompts import Environment, build_system_prompt
@@ -87,6 +88,16 @@ class Agent:
         """
         Run one invocation of the agent.
 
+        The caller drives the generator with ``asend`` and answers some events:
+        - PermissionRequest: a list, [True] approves; anything else denies.
+        - PreToolUse: [result] once the tool has run.
+        - SubagentStart: a mapping {sub-agent id: final text} once the sub-agents
+          have run. It is yielded once per turn, after every tool call of the turn
+          went through permission and the approved regular tools ran, and lists
+          every approved spawn so the caller can run them in parallel. A missing id
+          is reported to the model as TOOL_NO_RESULT.
+        Every other event ignores the answer.
+
         Args:
             user_input (str): The user message to send to the model.
             effort (str, optional): Reasoning effort for this run only.
@@ -114,30 +125,29 @@ class Agent:
 
             # Every tool call in the assistant message must get a tool result in the
             # history, even if the caller closes the generator (or throws into it)
-            # mid-loop. Otherwise the next provider call would be rejected.
-            answered = 0
+            # mid-turn. Otherwise the next provider call would be rejected. Results are
+            # collected by tool call id and written in the model's call order.
+            results: dict[str, str] = {}
+            spawns: list[SubagentTask] = []  # every valid spawn, in call order
+            approved_spawns: list[SubagentTask] = []
             try:
                 for tool_call in tool_calls:
                     is_spawn = tool_call.name == "spawn_agent"
-                    task, effort_arg = "", ""
-                    invalid_spawn: str | None = None
+                    subagent: SubagentTask | None = None
                     if is_spawn:
                         try:
                             task, effort_arg = validate_spawn_agent_args(**tool_call.arguments)
                         except (TypeError, ValueError) as exc:
-                            invalid_spawn = INVALID_SPAWN_ARGS_RESULT.format(error=exc)
-
-                    if invalid_spawn is not None:
-                        # Nothing can run: report the error to the model without
-                        # asking for permission or starting a sub-agent.
-                        self.history.append(
-                            {"role": "tool", "tool_call_id": tool_call.id, "content": invalid_spawn}
-                        )
-                        answered += 1
-                        yield PostToolUse(
-                            id=tool_call.id, tool_name=tool_call.name, result=invalid_spawn
-                        )
-                        continue
+                            # Nothing can run: report the error to the model without
+                            # asking for permission or starting a sub-agent.
+                            results[tool_call.id] = INVALID_SPAWN_ARGS_RESULT.format(error=exc)
+                            yield PostToolUse(
+                                id=tool_call.id,
+                                tool_name=tool_call.name,
+                                result=results[tool_call.id],
+                            )
+                            continue
+                        subagent = SubagentTask(id=tool_call.id, task=task, effort=effort_arg)
 
                     # Every tool call asks for permission. The caller answers with a
                     # list: [True] approves, anything else (including None) denies.
@@ -148,42 +158,51 @@ class Agent:
                         answer is True for answer in permission_answers
                     )
 
-                    if approved:
-                        # The caller runs the tool (or the sub-agent) and answers
-                        # with [result].
-                        if is_spawn:
-                            pre_event: Event = SubagentStart(
-                                id=tool_call.id, task=task, effort=effort_arg
-                            )
+                    if subagent is not None:
+                        # Sub-agents are started together once every call of the turn
+                        # has been through permission, so they can run in parallel.
+                        spawns.append(subagent)
+                        if approved:
+                            approved_spawns.append(subagent)
                         else:
-                            pre_event = PreToolUse(
-                                id=tool_call.id,
-                                tool_name=tool_call.name,
-                                args=tool_call.arguments,
-                            )
-                        tool_answers = yield pre_event
-                        result = str(tool_answers[0]) if tool_answers else TOOL_NO_RESULT
-                    else:
-                        result = TOOL_DENIED_RESULT
+                            results[tool_call.id] = TOOL_DENIED_RESULT
+                        continue
 
-                    self.history.append(
-                        {"role": "tool", "tool_call_id": tool_call.id, "content": result}
+                    if approved:
+                        # The caller runs the tool and answers with [result].
+                        tool_answers = yield PreToolUse(
+                            id=tool_call.id, tool_name=tool_call.name, args=tool_call.arguments
+                        )
+                        results[tool_call.id] = (
+                            str(tool_answers[0]) if tool_answers else TOOL_NO_RESULT
+                        )
+                    else:
+                        results[tool_call.id] = TOOL_DENIED_RESULT
+                    yield PostToolUse(
+                        id=tool_call.id, tool_name=tool_call.name, result=results[tool_call.id]
                     )
-                    answered += 1
 
-                    if is_spawn:
-                        yield SubagentStop(id=tool_call.id, task=task, result=result)
-                    else:
-                        yield PostToolUse(id=tool_call.id, tool_name=tool_call.name, result=result)
+                if approved_spawns:
+                    # One event for every approved sub-agent of the turn. The caller
+                    # runs them (in parallel if it wants) and answers with a mapping
+                    # from each sub-agent id to its final text.
+                    subagent_answers = yield SubagentStart(subagents=tuple(approved_spawns))
+                    for subagent in approved_spawns:
+                        results[subagent.id] = self._subagent_result(subagent_answers, subagent.id)
             finally:
-                for tool_call in tool_calls[answered:]:
+                for tool_call in tool_calls:
                     self.history.append(
                         {
                             "role": "tool",
                             "tool_call_id": tool_call.id,
-                            "content": TOOL_INTERRUPTED_RESULT,
+                            "content": results.get(tool_call.id, TOOL_INTERRUPTED_RESULT),
                         }
                     )
+
+            # Approved and denied sub-agents alike, in call order. Yielded after the
+            # history is complete: a closing generator cannot yield in ``finally``.
+            for subagent in spawns:
+                yield SubagentStop(id=subagent.id, task=subagent.task, result=results[subagent.id])
 
             if not tool_calls:
                 if self.output_schema is not None and not self._matches_output_schema(full_content):
@@ -250,6 +269,14 @@ class Agent:
             model_turn.tool_calls = list(response.tool_calls)
             if model_turn.content:
                 yield MessageDisplay(text=model_turn.content)
+
+    @staticmethod
+    def _subagent_result(answers: Any, subagent_id: str) -> str:
+        """Return one sub-agent's result from the caller's answer to SubagentStart."""
+        if not isinstance(answers, Mapping):
+            return TOOL_NO_RESULT
+        value = answers.get(subagent_id)
+        return TOOL_NO_RESULT if value is None else str(value)
 
     def _append_assistant_message(self, model_turn: _ModelTurn) -> None:
         """Record the model's message and its tool calls."""

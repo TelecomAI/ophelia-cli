@@ -27,6 +27,9 @@ class ProviderConfig:
     # Provider LiteLLM dispatches to when it differs from the config key, as
     # LiteLLM only routes to providers it knows. Defaults to the config key.
     litellm_provider: str | None = None
+    # How internal effort levels map to provider-specific values. None forwards
+    # reasoning_effort unchanged; a None value in the map drops the key.
+    effort_map: dict[str, str | None] | None = None
 
 
 # the default schema is: <provider>/<model>
@@ -64,6 +67,7 @@ PROVIDER_CONFIGS: dict[str, ProviderConfig] = {
         default_model="rezel/latest",
         base_url="https://ia.rezel.net/api",
         litellm_provider="openai",
+        effort_map={"low": "low", "medium": "high", "high": "high"},
     ),
 }
 
@@ -318,6 +322,13 @@ class Provider:
         **extra: Any,
     ) -> dict[str, Any]:
         """Assemble `acompletion` kwargs, removing unset optional values."""
+        config = PROVIDER_CONFIGS.get(self.provider)
+        if config and config.effort_map is not None and "reasoning_effort" in extra:
+            mapped = config.effort_map.get(extra["reasoning_effort"])
+            if mapped is None:
+                extra.pop("reasoning_effort")
+            else:
+                extra["reasoning_effort"] = mapped
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,

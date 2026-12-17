@@ -66,14 +66,23 @@ class ThinkingDisplay:
 
 
 @dataclass(frozen=True)
-class SubagentStart:
+class SubagentTask:
     """
-    emitted when a subagent starts
+    one sub-agent to start, built from a spawn_agent tool call
     """
 
-    id: str
+    id: str  # the spawn_agent tool call id
     task: str
     effort: str = "medium"
+
+
+@dataclass(frozen=True)
+class SubagentStart:
+    """
+    emitted when one or more subagents start
+    """
+
+    subagents: tuple[SubagentTask, ...]
 
 
 @dataclass(frozen=True)
