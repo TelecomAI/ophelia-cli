@@ -9,7 +9,10 @@ evaluates Ophelia on the same tasks:
   do not tune Ophelia on the tasks we report.
 
 The task contents come from the public SWE-bench Lite dataset on Hugging Face, downloaded
-with the ``datasets`` package (install it with ``uv sync --group eval``).
+with the ``datasets`` package (install it with ``uv sync --group eval``). We use the
+``SWE-bench/SWE-bench_Lite`` copy, which the ``swebench`` package (version 5 and later)
+reads for scoring: it has the same tasks, patches and tests as ``princeton-nlp/SWE-bench_Lite``,
+plus the Docker image of each task and the script that runs its tests.
 """
 
 import json
@@ -17,7 +20,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-DATASET_NAME = "princeton-nlp/SWE-bench_Lite"
+DATASET_NAME = "SWE-bench/SWE-bench_Lite"
 TEST_IDS_PATH = Path(__file__).with_name("lite_ids.txt")
 DEV_IDS_PATH = Path(__file__).with_name("lite_dev_ids.txt")
 IDS_PATHS = {"test": TEST_IDS_PATH, "dev": DEV_IDS_PATH}
@@ -36,6 +39,7 @@ class Task:
     pass_to_pass: tuple[str, ...]  # tests that must keep passing
     test_patch: str  # adds the FAIL_TO_PASS tests, which do not exist at base_commit
     gold_patch: str  # the developers' real fix, used to check the scorer
+    image: str  # Docker image with the repository at base_commit and its dependencies
 
 
 def load_tasks(split: str = "test", ids_path: Path | None = None) -> list[Task]:
@@ -87,6 +91,7 @@ def task_from_row(row: dict) -> Task:
         pass_to_pass=_test_list(row["PASS_TO_PASS"]),
         test_patch=row["test_patch"],
         gold_patch=row["patch"],
+        image=row["image"],
     )
 
 
