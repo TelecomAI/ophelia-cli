@@ -16,12 +16,13 @@ permissions:
   contents: read
 
 jobs:
-  # Only dev may be merged into main
+  # Only dev may be merged into main. The job always runs so the required
+  # check is never left as "skipped" on pushes and PRs into dev.
   guard-main:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - name: Only dev can be merged into main
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         env:
           HEAD_REF: ${{ github.head_ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -31,7 +32,8 @@ jobs:
             exit 1
           fi
 
-  test:
+  tests:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +58,21 @@ jobs:
           if [ -d tests ]; then uv run pytest; else echo "No tests directory yet, skipping."; fi
       - name: Build package
         run: uv build
+
+  # Single required check reported by the repository ruleset.
+  test:
+    if: always()
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: All tests passed
+        env:
+          RESULT: ${{ needs.tests.result }}
+        run: |
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::Test matrix did not pass: $RESULT"
+            exit 1
+          fi
 
   # After a merge into dev
   deploy-dev:
