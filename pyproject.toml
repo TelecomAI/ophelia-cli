@@ -4,21 +4,26 @@ name = "ophelia-cli"
 version = "0.1.0"
 description = "A cli AI coding assistant."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "rich",
     "prompt-toolkit",
     "python-dotenv",
+    "pytest>=9.1.1",
+    "litellm>=1.109.1",
 ]
 
 [project.scripts]
-ophelia = "src.cli:main"
+ophelia = "src.main:main"
 
 [dependency-groups]
 dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
+]
+eval = [
+    "datasets>=5.2.0",
 ]
 
 [build-system]
@@ -30,7 +35,7 @@ packages = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py314"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -6,6 +6,7 @@ on:
   # PRs into dev (feature -> dev) and into main (dev -> main)
   pull_request:
     branches: [dev, main]
+    types: [opened, synchronize, reopened]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -15,12 +16,13 @@ permissions:
   contents: read
 
 jobs:
-  # Only dev may be merged into main
+  # Only dev may be merged into main. The job always runs so the required
+  # check is never left as "skipped" on pushes and PRs into dev.
   guard-main:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     steps:
       - name: Only dev can be merged into main
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         env:
           HEAD_REF: ${{ github.head_ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -30,24 +32,47 @@ jobs:
             exit 1
           fi
 
-  test:
-    runs-on: ubuntu-latest
+  tests:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
         with:
           enable-cache: true
-      - run: uv python install 3.12
+          version: "0.13.7"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: uv python install 3.14
       - run: uv sync --frozen
       - name: Lint
         run: uv run ruff check .
       - name: Format check
         run: uv run ruff format --check .
       - name: Tests
+        shell: bash
         run: |
           if [ -d tests ]; then uv run pytest; else echo "No tests directory yet, skipping."; fi
       - name: Build package
         run: uv build
+
+  # Single required check reported by the repository ruleset.
+  test:
+    if: always()
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: All tests passed
+        env:
+          RESULT: ${{ needs.tests.result }}
+        run: |
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::Test matrix did not pass: $RESULT"
+            exit 1
+          fi
 
   # After a merge into dev
   deploy-dev:
@@ -56,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: development
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: echo "Deploy/pre-release step for dev goes here."
 
   # After dev is merged into main
@@ -66,5 +91,5 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: echo "Production release/publish step goes here."
