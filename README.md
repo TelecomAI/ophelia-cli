@@ -1,6 +1,5 @@
 # ophelia-cli
 
-[![LangChain](https://img.shields.io/badge/LangChain-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain.com/)
 [![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![uv](https://img.shields.io/badge/uv-261230?style=for-the-badge&logo=astral&logoColor=white)](https://docs.astral.sh/uv/)
 
